@@ -30,10 +30,11 @@ function writeThread(db, project, s, messages) {
   const lastUser = messages.findLast(m => m.role === 'user')
   db.prepare(`INSERT INTO projection_threads
     (thread_id, project_id, title, branch, worktree_path, created_at, updated_at, archived_at,
-     runtime_mode, model_selection_json, latest_user_message_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'approval-required', ?, ?)`)
+     settled_override, settled_at, runtime_mode, model_selection_json, latest_user_message_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approval-required', ?, ?)`)
     .run(s.id, project, title, s.branch || null, s.worktree || null,
       iso(s.created), iso(s.updated), s.archived == null ? null : iso(s.archived),
+      s.settled == null ? null : 'settled', s.settled == null ? null : iso(s.settled),
       selection, lastUser ? iso(lastUser.time) : null)
   const insert = db.prepare(`INSERT INTO projection_thread_messages
     (thread_id, message_id, role, text, is_streaming, created_at, updated_at)
@@ -67,7 +68,7 @@ export async function migrate(source, options) {
     }
     source = Array.from(source)
     locateProjects(source, projects.keys(), options.maps, options.repos)
-    const totals = { imported: 0, archived: 0, unarchived: 0, messages: 0, existing: 0, empty: 0, unresolved: 0, newProjects: 0 }
+    const totals = { imported: 0, settled: 0, archived: 0, unarchived: 0, messages: 0, existing: 0, empty: 0, unresolved: 0, newProjects: 0 }
     const counts = new Map()
     let snapshot
     const known = db.prepare(`SELECT 1 FROM projection_threads WHERE thread_id = ?
@@ -87,12 +88,18 @@ export async function migrate(source, options) {
       const messages = s.messages()
       if (!messages.length) { totals.empty++; console.error('No messages:', s.id); continue }
       let archived = s.archived
-      if (s.exec && options.exec === 'archive') archived ??= s.updated
-      else if (archived != null && archived >= options.activateSince) {
+      let settled = null
+      if (s.exec && options.exec === 'archive') {
+        archived ??= s.updated
+      } else if (archived != null && options.activateSince == null) {
+        settled = archived
+        archived = null
+        totals.settled++
+      } else if (archived != null && archived >= options.activateSince) {
         archived = null
         totals.unarchived++
       }
-      pending.push({ s: { ...s, archived }, messages })
+      pending.push({ s: { ...s, archived, settled }, messages })
       counts.set(s.root, (counts.get(s.root) ?? 0) + 1)
       totals.imported++
       totals.messages += messages.length

@@ -21,10 +21,11 @@ async function main() {
   if (args.help || !positionals.length) {
     console.log(`Usage: t3-history-import <codex|claude> [options]
 Preview by default. Stop T3 Code before --apply.
+Archived Codex threads import as Settled and remain searchable.
   --apply             Back up statev2.sqlite and write the import
   --project PATH      Only this main checkout
   --archive-days N    Include active and recently archived threads (default all)
-  --unarchive-days N  Make recently archived threads active and searchable in T3
+  --unarchive-days N  Instead import recent archives as active and older ones as archived
   --exec MODE         keep, archive or skip Codex exec threads (default skip)
   --repos PATH        Look for missing checkouts under PATH/{owner/}repo
   --map FROM=PATH     Map a source cwd or Git URL to a project (repeatable)

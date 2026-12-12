@@ -11,7 +11,7 @@ other versions. It writes to internal T3 tables, so try a copy of your profile f
 Start T3 Code once to initialize the target. Run these commands from the repository root.
 
 ```sh
-node src/cli.js codex --list --repos "$HOME/Documents/code" --unarchive-days 14
+node src/cli.js codex --list --repos "$HOME/Documents/code"
 node src/cli.js claude --list
 ```
 
@@ -25,7 +25,7 @@ Finish active conversations and quit T3 Code, including its background server.
 Add `--apply` to the preview command when you are ready. To limit the import to one repository, use its main checkout.
 
 ```sh
-node src/cli.js codex --project "$HOME/src/example" --unarchive-days 14 --apply
+node src/cli.js codex --project "$HOME/src/example" --apply
 node src/cli.js claude --project "$HOME/src/example" --apply
 ```
 
@@ -41,9 +41,12 @@ It does not append messages or change the archive status of previously imported 
 
 - Codex includes interactive CLI and editor conversations, including older records without a thread source.
   Subagents and `codex exec` are excluded by default. Use `--exec keep` or `--exec archive` to include exec.
-- By default all Codex archives retain their status. T3 Code 0.1.15 omits archived messages from full-text search.
-  Use `--unarchive-days 14` to make recent archives searchable in T3 while keeping older ones archived.
-  Add `--archive-days 14` to omit older archives entirely. Both options use the archive date.
+- Archived Codex conversations go to **Settled** by default. They remain searchable outside the active list.
+  The original archive date becomes the settlement date. T3 applies its usual auto-settle rules to other threads.
+  Choose **Archive thread** in T3 to remove a conversation from search later.
+- Use `--archive-days 14` to skip archives older than 14 days. To override the default Settled behavior,
+  `--unarchive-days 14` imports recent archives as active and older ones as archived. T3 excludes archived
+  messages from search. Neither option changes the source.
 - Claude Code reads UUID-named JSONL files under `projects/*/`, ignores sidechains and tool results, and uses
   the latest copy of a duplicated session ID. Malformed logs are reported and skipped.
 - Both readers import text history. Images become placeholders. Tool calls, reasoning, file changes and provider

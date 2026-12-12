@@ -21,7 +21,7 @@ function fixture(t) {
     CREATE TABLE projection_projects(project_id, title, workspace_root, scripts_json,
       created_at, updated_at, deleted_at);
     CREATE TABLE projection_threads(thread_id PRIMARY KEY, project_id, title, branch, worktree_path,
-      created_at, updated_at, archived_at, runtime_mode, model_selection_json, latest_user_message_at);
+      created_at, updated_at, archived_at, settled_override, settled_at, runtime_mode, model_selection_json, latest_user_message_at);
     CREATE TABLE projection_thread_messages(thread_id, message_id PRIMARY KEY, role, text,
       is_streaming, created_at, updated_at);
     CREATE TABLE orchestration_v2_projection_threads(thread_id);
@@ -51,8 +51,15 @@ test('preview, backup, default exec exclusion, archive cutoff and replay', async
   before.close()
   assert.equal(db.prepare(count).get().n, 2)
   assert.equal(db.prepare('SELECT count(*) AS n FROM projection_projects').get().n, 1)
-  assert.equal(db.prepare('SELECT archived_at FROM projection_threads WHERE thread_id=?').get('recent').archived_at,
-    new Date(500).toISOString())
+  assert.equal(result.totals.settled, 1)
+  assert.equal(result.totals.archived, 0)
+  const status = db.prepare('SELECT archived_at, settled_override, settled_at FROM projection_threads WHERE thread_id=?')
+  assert.deepEqual({ ...status.get('recent') }, {
+    archived_at: null, settled_override: 'settled', settled_at: new Date(500).toISOString()
+  })
+  assert.deepEqual({ ...status.get('example') }, {
+    archived_at: null, settled_override: null, settled_at: null
+  })
   const again = await migrate(rows, options)
   assert.equal(again.totals.existing, 2)
   assert.equal(again.snapshot, undefined)
@@ -131,4 +138,14 @@ test('recent archives become searchable only in the target', async t => {
   assert.equal(recent.archived, 400)
   assert.equal(db.prepare('SELECT thread_id FROM projection_threads WHERE archived_at IS NULL').get().thread_id,
     recent.id)
+})
+
+test('explicit exec archive takes precedence over the default settlement policy', async t => {
+  const { home, db, session } = fixture(t)
+  const rows = [{ ...session, exec: true }, { ...session, id: 'review', exec: true, archived: 300 }]
+  const { totals } = await migrate(rows, { home, apply: true, exec: 'archive' })
+  assert.equal(totals.archived, 2)
+  assert.equal(totals.settled, 0)
+  const dates = db.prepare('SELECT archived_at FROM projection_threads WHERE settled_at IS NULL ORDER BY archived_at')
+  assert.deepEqual(dates.all().map(row => row.archived_at), [200, 300].map(ms => new Date(ms).toISOString()))
 })
