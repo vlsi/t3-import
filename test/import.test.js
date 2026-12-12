@@ -1,0 +1,134 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { migrate } from '../src/t3.js'
+import { locateProjects } from '../src/projects.js'
+import { readClaude } from '../src/claude.js'
+import { codex } from '../src/codex.js'
+
+function fixture(t) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'history-test-')))
+  t.after(() => rmSync(home, { recursive: true }))
+  mkdirSync(join(home, 'userdata'))
+  const path = join(home, 'userdata/statev2.sqlite')
+  const db = new DatabaseSync(path)
+  db.exec(`
+    CREATE TABLE effect_sql_migrations(migration_id);
+    INSERT INTO effect_sql_migrations VALUES (133);
+    CREATE TABLE projection_projects(project_id, title, workspace_root, scripts_json,
+      created_at, updated_at, deleted_at);
+    CREATE TABLE projection_threads(thread_id PRIMARY KEY, project_id, title, branch, worktree_path,
+      created_at, updated_at, archived_at, runtime_mode, model_selection_json, latest_user_message_at);
+    CREATE TABLE projection_thread_messages(thread_id, message_id PRIMARY KEY, role, text,
+      is_streaming, created_at, updated_at);
+    CREATE TABLE orchestration_v2_projection_threads(thread_id);
+    CREATE TABLE orchestration_events(event_id, aggregate_kind, stream_id, stream_version,
+      event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version);
+  `)
+  t.after(() => db.close())
+  const session = {
+    cwd: home, id: 'example', created: 100, updated: 200,
+    messages: () => [{ text: 'Hello', time: 100, role: 'user' }]
+  }
+  return { db, home, session }
+}
+
+test('preview, backup, default exec exclusion, archive cutoff and replay', async t => {
+  const { home, session, db } = fixture(t)
+  const rows = [session, { ...session, exec: true, id: 'exec' },
+    { ...session, archived: 500, id: 'recent' }, { ...session, archived: 300, id: 'old' }]
+  const count = 'SELECT count(*) AS n FROM projection_threads'
+  const options = { home, cutoff: 400 }
+  assert.equal((await migrate(rows, options)).totals.imported, 2)
+  assert.equal(db.prepare(count).get().n, 0)
+  options.apply = true
+  const result = await migrate(rows, options)
+  const before = new DatabaseSync(result.snapshot, { readOnly: true })
+  assert.equal(before.prepare(count).get().n, 0)
+  before.close()
+  assert.equal(db.prepare(count).get().n, 2)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM projection_projects').get().n, 1)
+  assert.equal(db.prepare('SELECT archived_at FROM projection_threads WHERE thread_id=?').get('recent').archived_at,
+    new Date(500).toISOString())
+  const again = await migrate(rows, options)
+  assert.equal(again.totals.existing, 2)
+  assert.equal(again.snapshot, undefined)
+})
+
+test('a failed message rolls back the entire batch including project events', async t => {
+  const { home, session, db } = fixture(t)
+  db.exec(`CREATE TRIGGER reject BEFORE INSERT ON projection_thread_messages
+    WHEN NEW.thread_id = 'bad' BEGIN SELECT RAISE(ABORT, 'failed'); END`)
+  await assert.rejects(migrate([session, { ...session, id: 'bad' }], { home, apply: true }), /failed/)
+  for (const table of ['projection_threads','projection_projects','projection_thread_messages','orchestration_events']) {
+    assert.equal(db.prepare('SELECT count(*) AS n FROM ' + table).get().n, 0)
+  }
+})
+
+test('refuses an unknown schema and a running server', async t => {
+  const { home, db } = fixture(t)
+  db.exec('UPDATE effect_sql_migrations SET migration_id = 134')
+  await assert.rejects(migrate([], { home, apply: true }), /schema/)
+  writeFileSync(join(home, 'userdata/server-runtime.json'), '{}')
+  await assert.rejects(migrate([], { home, apply: true }), /Stop T3/)
+})
+
+test('deleted worktrees use a unique remote and never a matching basename alone', t => {
+  const { home } = fixture(t)
+  const remote = 'https://example.org/org/repo.git'
+  const deleted = { cwd: join(home, '.codex/worktrees/123/repo'), remote }
+  const other = { ...deleted, remote: 'https://example.org/other/repo.git' }
+  const local = { cwd: join(home, 'repo/.claude/worktrees/temp'), remote: 'git@example.org:org/repo.git' }
+  locateProjects([deleted, other, local], [])
+  assert.equal(deleted.root, join(home, 'repo'))
+  assert.equal(other.root, undefined)
+  assert.equal(deleted.worktree, undefined)
+})
+
+test('Claude keeps Unicode line separators and drops tools, thinking and sidechains', async t => {
+  const { home } = fixture(t)
+  const path = join(home, 'thread.jsonl')
+  const user = { type: 'user', cwd: home, timestamp: new Date(0), message: { content: 'a\u2028b' } }
+  const rows = [user, { ...user, isSidechain: true },
+    { ...user, type: 'assistant', message: { content: [
+      { type: 'thinking', thinking: 'private' }, { type: 'text', text: 'answer' }] } },
+    { ...user, message: { content: [{ type: 'tool_result', content: 'output' }] } }]
+  writeFileSync(path, rows.map(row => JSON.stringify(row)).join('\n'))
+  assert.deepEqual((await readClaude(path)).messages().map(m => m.text), ['a\u2028b', 'answer'])
+})
+
+test('Codex reads projected messages in rollout order and excludes subagents', async t => {
+  const { home } = fixture(t)
+  const state = new DatabaseSync(join(home, 'state_5.sqlite'))
+  state.exec(`CREATE TABLE threads(id,cwd,git_origin_url,git_branch,source,model,name,title,
+    created_at,updated_at,archived,archived_at,thread_source);
+    INSERT INTO threads VALUES ('a','/test',NULL,NULL,'cli',NULL,'Name','Prompt',1,2,1,3,'user'),
+      ('b','/test',NULL,NULL,'cli',NULL,NULL,'Hidden',1,2,0,NULL,'subagent')`)
+  state.close()
+  const history = new DatabaseSync(join(home, 'thread_history_1.sqlite'))
+  history.exec(`CREATE TABLE thread_items(thread_id,item_json,item_type,rollout_ordinal,created_at_ms);
+    INSERT INTO thread_items VALUES
+      ('a','{"type":"agentMessage","text":"result"}','agentMessage',2,2000),
+      ('a','{"type":"userMessage","content":[{"type":"text","text":"start"}]}','userMessage',1,1000)`)
+  history.close()
+  await codex(home, rows => {
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].archived, 3000)
+    assert.deepEqual(rows[0].messages().map(m => m.text), ['start','result'])
+  })
+})
+
+test('recent archives become searchable only in the target', async t => {
+  const { home, session, db } = fixture(t)
+  const recent = { ...session, archived: 400 }
+  const old = { ...session, id: 'old', archived: 399 }
+  const result = await migrate([recent, old], { home, apply: true, activateSince: 400 })
+  assert.equal(result.totals.unarchived, 1)
+  assert.equal(result.totals.archived, 1)
+  assert.equal(recent.archived, 400)
+  assert.equal(db.prepare('SELECT thread_id FROM projection_threads WHERE archived_at IS NULL').get().thread_id,
+    recent.id)
+})
