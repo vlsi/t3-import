@@ -28,6 +28,7 @@ export async function readClaude(path) {
   const id = basename(path, '.jsonl')
   const messages = []
   const seen = new Set()
+  const entrypoints = new Set()
   let custom, generated, cwd, branch, model
   let number = 0
   for await (const line of jsonLines(path)) {
@@ -41,6 +42,9 @@ export async function readClaude(path) {
     }
     if (row.type === 'custom-title') custom = row.customTitle
     if (row.type === 'ai-title') generated = row.aiTitle
+    if (row.entrypoint && (row.type === 'user' || row.type === 'assistant')) {
+      entrypoints.add(row.entrypoint)
+    }
     if (row.isSidechain || row.isMeta || row.isCompactSummary || row.isApiErrorMessage) continue
     if (row.type !== 'user' && row.type !== 'assistant') continue
     if (row.uuid && seen.has(row.uuid)) continue
@@ -58,6 +62,7 @@ export async function readClaude(path) {
   }
   if (!messages.length) return null
   return {
+    cli: entrypoints.size === 1 && entrypoints.has('cli'),
     provider: 'claudeAgent', id, cwd, branch, model: model || 'claude-sonnet-4-6',
     title: custom || generated, created: messages[0].time, updated: messages.at(-1).time,
     messages: () => messages
@@ -76,7 +81,9 @@ export async function claude(home, run, desktop) {
       const session = await readClaude(join(directory, f.name))
       if (!session) { empty++; continue }
       const previous = sessions.get(session.id)
-      if (!previous || previous.updated < session.updated) sessions.set(session.id, session)
+      const latest = previous && previous.updated >= session.updated ? previous : session
+      if (previous) latest.cli = previous.cli && session.cli
+      sessions.set(session.id, latest)
     }
   }
   if (empty) console.error('Claude files with no conversation text:', empty)
@@ -87,6 +94,7 @@ export async function claude(home, run, desktop) {
       const record = records.get(s.id)
       if (!record) continue
       matched++
+      s.cli = false
       s.title = record.title || s.title
       s.lastActivity = record.lastActivity
       s.archived = record.archived

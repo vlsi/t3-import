@@ -14,6 +14,7 @@ async function main() {
     options: {
       help: { type: 'boolean', short: 'h' }, apply: { type: 'boolean' },
       't3-home': string, 'source-home': string, project: string, repos: string, exec: string,
+      'cli-settle-hours': string, 'cli-archive-months': string,
       'settle-months': string, 'claude-desktop': string,
       'archive-days': string, 'unarchive-days': string,
       map: { ...string, multiple: true }, list: { type: 'boolean' }
@@ -27,6 +28,8 @@ Archived threads import as Settled and remain searchable.
   --project PATH      Only this main checkout
   --settle-months N   Settle archives with activity in the last N calendar months
   --claude-desktop DIR  Read archive status from Claude Desktop's claude-code-sessions
+  --cli-settle-hours N  Settle CLI threads after N idle hours (0 for immediate)
+  --cli-archive-months N  Archive CLI threads idle for more than N calendar months
   --archive-days N    Include active and recently archived threads (default all)
   --unarchive-days N  Instead import recent archives as active and older ones as archived
   --exec MODE         keep, archive or skip Codex exec threads (default skip)
@@ -48,12 +51,15 @@ Archived threads import as Settled and remain searchable.
     if (!Number.isSafeInteger(days) || days < 0) throw Error('Expected nonnegative days for --' + flag)
     return now - days * 86400000
   }
-  const settleMonths = args['settle-months'] == null ? undefined : Number(args['settle-months'])
-  if (settleMonths != null) {
-    if (!Number.isSafeInteger(settleMonths) || settleMonths < 0 || settleMonths > 12000) {
-      throw Error('Expected 0 to 12000 months for --settle-months')
-    }
-    if (args['unarchive-days'] != null) throw Error('Choose --settle-months or --unarchive-days')
+  function threshold(flag) {
+    if (args[flag] == null) return undefined
+    const n = Number(args[flag])
+    if (!Number.isSafeInteger(n) || n < 0 || n > 12000) throw Error('Expected 0 to 12000 for --' + flag)
+    return n
+  }
+  const settleMonths = threshold('settle-months')
+  if (settleMonths != null && args['unarchive-days'] != null) {
+    throw Error('Choose --settle-months or --unarchive-days')
   }
   const exec = args.exec ?? 'skip'
   if (!['keep','archive','skip'].includes(exec)) throw Error('Invalid exec policy')
@@ -67,6 +73,7 @@ Archived threads import as Settled and remain searchable.
     repos: args.repos && resolve(args.repos),
     apply: args.apply, maps, exec, project: args.project && canonical(resolve(args.project)),
     home: resolve(args['t3-home'] || process.env.T3CODE_HOME || join(homedir(), '.t3')),
+    cliSettleHours: threshold('cli-settle-hours'), cliArchiveMonths: threshold('cli-archive-months'),
     settleMonths, cutoff: since('archive-days'), activateSince: since('unarchive-days')
   }
   const [read, defaultHome] = positionals[0] === 'codex'

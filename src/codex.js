@@ -40,7 +40,7 @@ export async function codex(home, run) {
         ORDER BY created_at, id`).iterate()) {
         sessions.push({
           id: row.id, provider: 'codex', cwd: row.cwd, remote: row.git_origin_url,
-          branch: row.git_branch, exec: row.source === 'exec', model: row.model,
+          branch: row.git_branch, cli: row.source === 'cli', exec: row.source === 'exec', model: row.model,
           title: row.name || names.get(row.id) || row.title,
           created: row.created_at * 1000, updated: row.updated_at * 1000,
           lastActivity: row.archived ? activity.get(row.id, row.id).time : null,

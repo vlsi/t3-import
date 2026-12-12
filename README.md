@@ -61,6 +61,17 @@ It does not append messages or change the archive status of previously imported 
 - Both readers import text history. Images become placeholders. Tool calls, reasoning, file changes and provider
   resume bindings are outside the import. Continuing a thread in T3 can start a new provider session.
 
+### CLI inactivity
+
+For either provider, add `--cli-settle-hours 0 --cli-archive-months 3` to settle even fresh CLI
+threads and archive those whose last message is more than three calendar months old. Use
+`--cli-settle-hours 2` to keep the first two hours active instead. Archiving takes priority.
+These opt-in rules apply once at import, only to threads without an explicit source archive.
+They use the most recent imported message, including assistant responses.
+
+Codex must report `source=cli`. Claude logs must identify only the `cli` entrypoint.
+Pass `--claude-desktop` to exclude matching Desktop records even if their logs say CLI.
+
 ## Matching projects
 
 Git's common directory identifies the main checkout. Existing linked worktrees retain their checkout path.

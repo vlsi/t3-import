@@ -9,10 +9,25 @@ export function addMonths(time, months) {
   return date.getTime()
 }
 
-export function targetStatus(session, options, now) {
+export function cliStatus(lastMessage, options, now) {
+  if (!Number.isFinite(lastMessage)) return {}
+  if (options.cliArchiveMonths != null && addMonths(lastMessage, options.cliArchiveMonths) < now) {
+    return { archived: now }
+  }
+  if (options.cliSettleHours != null && now - lastMessage >= options.cliSettleHours * 3600000) {
+    return { settled: lastMessage }
+  }
+  return {}
+}
+
+export function targetStatus(session, options, now, messages = []) {
   const archived = session.archived
   if (session.exec && options.exec === 'archive') return { archived: archived ?? session.updated }
-  if (archived == null) return {}
+  if (archived == null) {
+    if (!session.cli) return {}
+    const last = messages.reduce((time, message) => Math.max(time, message.time), -Infinity)
+    return cliStatus(last, options, now)
+  }
   if (options.activateSince != null) {
     return archived >= options.activateSince ? { archived: null } : { archived }
   }

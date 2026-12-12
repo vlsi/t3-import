@@ -89,7 +89,7 @@ export async function migrate(source, options) {
       if (known.get(s.id, s.id, s.id)) { totals.existing++; continue }
       const messages = s.messages()
       if (!messages.length) { totals.empty++; console.error('No messages:', s.id); continue }
-      const status = targetStatus(s, options, now)
+      const status = targetStatus(s, options, now, messages)
       if (status.settled != null) totals.settled++
       else if (status.archived != null) totals.archived++
       else if (s.archived != null) totals.unarchived++

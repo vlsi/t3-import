@@ -126,6 +126,7 @@ test('Codex reads projected messages in rollout order and excludes subagents', a
   history.close()
   await codex(home, rows => {
     assert.equal(rows.length, 1)
+    assert.equal(rows[0].cli, true)
     assert.equal(rows[0].archived, 3000)
     assert.equal(rows[0].lastActivity, 2000)
     assert.deepEqual(rows[0].messages().map(m => m.text), ['start','result'])
@@ -196,4 +197,33 @@ test('archive age uses the last action for both providers and preserves older ar
   const get = db.prepare('SELECT archived_at, settled_at FROM projection_threads WHERE thread_id = ?')
   assert.equal(get.get('example').archived_at, new Date(now).toISOString())
   assert.equal(get.get('recent').settled_at, new Date(now - 100).toISOString())
+})
+
+test('CLI inactivity uses the latest message and gives archiving priority', () => {
+  const now = new Date(2026, 11, 12, 12).getTime()
+  const options = { cliSettleHours: 2, cliArchiveMonths: 3 }
+  const session = { cli: true, updated: now }
+  const status = time => targetStatus(session, options, now, [{ time }, { time: 1 }])
+  const boundary = new Date(2026, 8, 12, 12).getTime()
+  assert.deepEqual(status(boundary - 1), { archived: now })
+  assert.deepEqual(status(boundary), { settled: boundary })
+  const recent = now - 7200000
+  assert.deepEqual(status(recent), { settled: recent })
+  assert.deepEqual(status(recent + 1), {})
+  assert.deepEqual(targetStatus(session, { cliSettleHours: 0 }, now, [{ time: now }]), { settled: now })
+  assert.deepEqual(targetStatus({ cli: false }, options, now, [{ time: 10 }]), {})
+  assert.deepEqual(targetStatus(session, {}, now, [{ time: 10 }]), {})
+})
+
+test('Claude CLI requires an explicit and unambiguous entrypoint', async t => {
+  const { home } = fixture(t)
+  const path = join(home, 'session.jsonl')
+  for (const [entrypoints, expected] of [
+    [['cli'], true], [['cli', 'claude-desktop'], false], [['sdk-cli'], false], [[undefined], false]
+  ]) {
+    writeFileSync(path, entrypoints.map(entrypoint => JSON.stringify({
+      type: 'user', timestamp: new Date(100), cwd: home, entrypoint, message: { content: 'test' }
+    })).join('\n'))
+    assert.equal((await readClaude(path)).cli, expected)
+  }
 })
