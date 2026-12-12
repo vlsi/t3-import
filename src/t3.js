@@ -2,6 +2,7 @@ import { DatabaseSync, backup } from 'node:sqlite'
 import { existsSync, mkdtempSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { targetStatus } from './activity.js'
 import { canonical, locateProjects } from './projects.js'
 
 const iso = time => new Date(time).toISOString()
@@ -75,6 +76,7 @@ export async function migrate(source, options) {
       UNION ALL SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?
       UNION ALL SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=? LIMIT 1`)
     const pending = []
+    const now = Date.now()
     for (const s of source) {
       if (s.exec && (options.exec ?? 'skip') === 'skip') continue
       if (s.archived != null && s.archived < options.cutoff) continue
@@ -87,23 +89,14 @@ export async function migrate(source, options) {
       if (known.get(s.id, s.id, s.id)) { totals.existing++; continue }
       const messages = s.messages()
       if (!messages.length) { totals.empty++; console.error('No messages:', s.id); continue }
-      let archived = s.archived
-      let settled = null
-      if (s.exec && options.exec === 'archive') {
-        archived ??= s.updated
-      } else if (archived != null && options.activateSince == null) {
-        settled = archived
-        archived = null
-        totals.settled++
-      } else if (archived != null && archived >= options.activateSince) {
-        archived = null
-        totals.unarchived++
-      }
-      pending.push({ s: { ...s, archived, settled }, messages })
+      const status = targetStatus(s, options, now)
+      if (status.settled != null) totals.settled++
+      else if (status.archived != null) totals.archived++
+      else if (s.archived != null) totals.unarchived++
+      pending.push({ s: { ...s, ...status }, messages })
       counts.set(s.root, (counts.get(s.root) ?? 0) + 1)
       totals.imported++
       totals.messages += messages.length
-      if (archived != null) totals.archived++
     }
     totals.newProjects = [...counts.keys()].filter(p => !projects.has(p)).length
     if (options.apply && pending.length) {

@@ -14,6 +14,7 @@ async function main() {
     options: {
       help: { type: 'boolean', short: 'h' }, apply: { type: 'boolean' },
       't3-home': string, 'source-home': string, project: string, repos: string, exec: string,
+      'settle-months': string, 'claude-desktop': string,
       'archive-days': string, 'unarchive-days': string,
       map: { ...string, multiple: true }, list: { type: 'boolean' }
     }
@@ -21,9 +22,11 @@ async function main() {
   if (args.help || !positionals.length) {
     console.log(`Usage: t3-history-import <codex|claude> [options]
 Preview by default. Stop T3 Code before --apply.
-Archived Codex threads import as Settled and remain searchable.
+Archived threads import as Settled and remain searchable.
   --apply             Back up statev2.sqlite and write the import
   --project PATH      Only this main checkout
+  --settle-months N   Settle archives with activity in the last N calendar months
+  --claude-desktop DIR  Read archive status from Claude Desktop's claude-code-sessions
   --archive-days N    Include active and recently archived threads (default all)
   --unarchive-days N  Instead import recent archives as active and older ones as archived
   --exec MODE         keep, archive or skip Codex exec threads (default skip)
@@ -45,6 +48,13 @@ Archived Codex threads import as Settled and remain searchable.
     if (!Number.isSafeInteger(days) || days < 0) throw Error('Expected nonnegative days for --' + flag)
     return now - days * 86400000
   }
+  const settleMonths = args['settle-months'] == null ? undefined : Number(args['settle-months'])
+  if (settleMonths != null) {
+    if (!Number.isSafeInteger(settleMonths) || settleMonths < 0 || settleMonths > 12000) {
+      throw Error('Expected 0 to 12000 months for --settle-months')
+    }
+    if (args['unarchive-days'] != null) throw Error('Choose --settle-months or --unarchive-days')
+  }
   const exec = args.exec ?? 'skip'
   if (!['keep','archive','skip'].includes(exec)) throw Error('Invalid exec policy')
   const maps = new Map()
@@ -57,13 +67,13 @@ Archived Codex threads import as Settled and remain searchable.
     repos: args.repos && resolve(args.repos),
     apply: args.apply, maps, exec, project: args.project && canonical(resolve(args.project)),
     home: resolve(args['t3-home'] || process.env.T3CODE_HOME || join(homedir(), '.t3')),
-    cutoff: since('archive-days'), activateSince: since('unarchive-days')
+    settleMonths, cutoff: since('archive-days'), activateSince: since('unarchive-days')
   }
   const [read, defaultHome] = positionals[0] === 'codex'
     ? [codex, process.env.CODEX_HOME || join(homedir(), '.codex')]
     : [claude, process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')]
   const home = args['source-home'] || defaultHome
-  const { totals, counts } = await read(home, rows => migrate(rows, options))
+  const { totals, counts } = await read(home, rows => migrate(rows, options), args['claude-desktop'])
   if (args.list) for (const [root, count] of counts) console.log(count, root)
   console.log(args.apply ? 'Applied' : 'Preview', options.home, totals)
 }

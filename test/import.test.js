@@ -1,3 +1,4 @@
+import { targetStatus } from '../src/activity.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
@@ -6,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { migrate } from '../src/t3.js'
 import { locateProjects } from '../src/projects.js'
-import { readClaude } from '../src/claude.js'
+import { claude, readClaude } from '../src/claude.js'
 import { codex } from '../src/codex.js'
 
 function fixture(t) {
@@ -116,14 +117,17 @@ test('Codex reads projected messages in rollout order and excludes subagents', a
       ('b','/test',NULL,NULL,'cli',NULL,NULL,'Hidden',1,2,0,NULL,'subagent')`)
   state.close()
   const history = new DatabaseSync(join(home, 'thread_history_1.sqlite'))
-  history.exec(`CREATE TABLE thread_items(thread_id,item_json,item_type,rollout_ordinal,created_at_ms);
+  history.exec(`CREATE TABLE thread_turns(thread_id, started_at, completed_at);
+    INSERT INTO thread_turns VALUES ('a',1,2);
+    CREATE TABLE thread_items(thread_id,item_json,item_type,rollout_ordinal,created_at_ms,started_at_ms,completed_at_ms);
     INSERT INTO thread_items VALUES
-      ('a','{"type":"agentMessage","text":"result"}','agentMessage',2,2000),
-      ('a','{"type":"userMessage","content":[{"type":"text","text":"start"}]}','userMessage',1,1000)`)
+      ('a','{"type":"agentMessage","text":"result"}','agentMessage',2,2000,NULL,NULL),
+      ('a','{"type":"userMessage","content":[{"type":"text","text":"start"}]}','userMessage',1,1000,NULL,NULL)`)
   history.close()
   await codex(home, rows => {
     assert.equal(rows.length, 1)
     assert.equal(rows[0].archived, 3000)
+    assert.equal(rows[0].lastActivity, 2000)
     assert.deepEqual(rows[0].messages().map(m => m.text), ['start','result'])
   })
 })
@@ -148,4 +152,48 @@ test('explicit exec archive takes precedence over the default settlement policy'
   assert.equal(totals.settled, 0)
   const dates = db.prepare('SELECT archived_at FROM projection_threads WHERE settled_at IS NULL ORDER BY archived_at')
   assert.deepEqual(dates.all().map(row => row.archived_at), [200, 300].map(ms => new Date(ms).toISOString()))
+})
+
+test('archive age starts with the last action, including the calendar month boundary', () => {
+  const lastActivity = new Date(2026, 0, 31, 12).getTime()
+  const boundary = new Date(2026, 3, 30, 12).getTime()
+  const session = { lastActivity, archived: boundary - 1, updated: boundary }
+  const options = { settleMonths: 3 }
+  assert.deepEqual(targetStatus(session, options, boundary), { archived: null, settled: lastActivity })
+  assert.deepEqual(targetStatus(session, options, boundary + 1), { archived: session.archived })
+  assert.deepEqual(targetStatus({ ...session, archived: null }, options, boundary + 1), {})
+})
+
+test('Claude Desktop joins archive metadata by CLI session ID', async t => {
+  const { home } = fixture(t)
+  const account = join(home, 'desktop/account/workspace')
+  mkdirSync(account, { recursive: true })
+  const folder = join(home, 'projects/example')
+  mkdirSync(folder, { recursive: true })
+  const id = '12345678-1234-1234-1234-123456789012'
+  writeFileSync(join(folder, id + '.jsonl'), JSON.stringify({
+    type: 'user', cwd: home, timestamp: new Date(100), message: { content: 'question' }
+  }))
+  writeFileSync(join(account, 'local_example.json'), JSON.stringify({
+    cliSessionId: id, isArchived: true, lastActivityAt: 200, archiveSetAtMs: 300, title: 'Example'
+  }))
+  const [row] = await claude(home, rows => Array.from(rows), join(home, 'desktop'))
+  assert.equal(row.title, 'Example')
+  assert.equal(row.lastActivity, 200)
+  assert.equal(row.archived, 300)
+})
+
+test('archive age uses the last action for both providers and preserves older archive dates', async t => {
+  const { home, session, db } = fixture(t)
+  const now = Date.now()
+  const rows = [
+    { ...session, provider: 'codex', lastActivity: 100, archived: now },
+    { ...session, provider: 'claudeAgent', id: 'recent', lastActivity: now - 100, archived: now }
+  ]
+  const { totals } = await migrate(rows, { home, apply: true, settleMonths: 3 })
+  assert.equal(totals.archived, 1)
+  assert.equal(totals.settled, 1)
+  const get = db.prepare('SELECT archived_at, settled_at FROM projection_threads WHERE thread_id = ?')
+  assert.equal(get.get('example').archived_at, new Date(now).toISOString())
+  assert.equal(get.get('recent').settled_at, new Date(now - 100).toISOString())
 })

@@ -44,7 +44,8 @@ export function locateProjects(sessions, projects, overrides = new Map(), repos)
   }
   for (const s of sessions) {
     if (!s.cwd || !isAbsolute(s.cwd)) continue
-    const path = canonical(s.cwd)
+    const cwd = canonical(s.cwd)
+    const path = !checkout(cwd) && s.originCwd && isAbsolute(s.originCwd) ? canonical(s.originCwd) : cwd
     const repo = checkout(path)
     if (repo) {
       s.root = repo.root
@@ -58,6 +59,12 @@ export function locateProjects(sessions, projects, overrides = new Map(), repos)
         register(s.root, s.remote)
       } else if (!path.includes(sep + '.codex' + sep + 'worktrees' + sep)) {
         s.fallback = path
+        if (!existsSync(path)) {
+          let ancestor = dirname(path)
+          while (ancestor !== dirname(ancestor) && !existsSync(ancestor)) ancestor = dirname(ancestor)
+          const parent = checkout(ancestor)
+          if (parent) s.root = parent.root
+        }
       }
     }
   }

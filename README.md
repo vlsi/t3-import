@@ -11,7 +11,7 @@ other versions. It writes to internal T3 tables, so try a copy of your profile f
 Start T3 Code once to initialize the target. Run these commands from the repository root.
 
 ```sh
-node src/cli.js codex --list --repos "$HOME/Documents/code"
+node src/cli.js codex --list --repos "$HOME/Documents/code" --settle-months 3
 node src/cli.js claude --list
 ```
 
@@ -44,9 +44,18 @@ It does not append messages or change the archive status of previously imported 
 - Archived Codex conversations go to **Settled** by default. They remain searchable outside the active list.
   The original archive date becomes the settlement date. T3 applies its usual auto-settle rules to other threads.
   Choose **Archive thread** in T3 to remove a conversation from search later.
+- With `--settle-months 3`, only source archives whose last activity was at most three calendar months ago
+  go to Settled. Older archives stay archived. The importer uses the last recorded Codex action or turn
+  completion, or Claude Desktop's last activity time. The exact anniversary still counts as recent.
+  The rule never archives an active source thread and does not run periodically.
+- To include Claude Desktop archive state, pass its session directory explicitly. On macOS, run
+  `node src/cli.js claude --claude-desktop "$HOME/Library/Application Support/Claude/claude-code-sessions" --settle-months 3`.
+  The importer matches Claude Code logs to Desktop records by CLI session ID. If an archive timestamp
+  is missing, the last activity time supplies the timestamp. Logs without a matching record have no known archive
+  status and follow the usual T3 rules.
 - Use `--archive-days 14` to skip archives older than 14 days. To override the default Settled behavior,
   `--unarchive-days 14` imports recent archives as active and older ones as archived. T3 excludes archived
-  messages from search. Neither option changes the source.
+  messages from search. Choose either `--unarchive-days` or `--settle-months`. Neither changes the source.
 - Claude Code reads UUID-named JSONL files under `projects/*/`, ignores sidechains and tool results, and uses
   the latest copy of a duplicated session ID. Malformed logs are reported and skipped.
 - Both readers import text history. Images become placeholders. Tool calls, reasoning, file changes and provider

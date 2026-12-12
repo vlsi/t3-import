@@ -1,3 +1,4 @@
+import { readDesktop } from './desktop.js'
 import { createReadStream } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { basename, join } from 'node:path'
@@ -63,7 +64,7 @@ export async function readClaude(path) {
   }
 }
 
-export async function claude(home, run) {
+export async function claude(home, run, desktop) {
   const root = join(home, 'projects')
   const sessions = new Map()
   let empty = 0
@@ -79,5 +80,24 @@ export async function claude(home, run) {
     }
   }
   if (empty) console.error('Claude files with no conversation text:', empty)
+  if (desktop) {
+    const records = await readDesktop(desktop)
+    let matched = 0
+    for (const s of sessions.values()) {
+      const record = records.get(s.id)
+      if (!record) continue
+      matched++
+      s.title = record.title || s.title
+      s.lastActivity = record.lastActivity
+      s.archived = record.archived
+      s.originCwd = record.originCwd
+    }
+    console.error('Matched Claude Desktop sessions:', matched)
+  }
+  for (const session of sessions.values()) {
+    const parentId = session.cwd?.match(/\/([0-9a-f-]{36})\/scratchpad(?:\/|$)/i)?.[1]
+    const parent = sessions.get(parentId)
+    if (parent) session.originCwd = parent.originCwd || parent.cwd
+  }
   return run(sessions.values())
 }

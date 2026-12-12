@@ -21,6 +21,13 @@ export async function codex(home, run) {
     const sessions = []
     const history = new DatabaseSync(join(home, 'thread_history_1.sqlite'), { readOnly: true })
     try {
+      const activity = history.prepare(`
+        SELECT max(at_ms) AS time FROM (
+          SELECT max(max(created_at_ms, coalesce(started_at_ms, 0), coalesce(completed_at_ms, 0))) AS at_ms
+          FROM thread_items WHERE thread_id = ?
+          UNION ALL
+          SELECT max(coalesce(completed_at, started_at)) * 1000 FROM thread_turns WHERE thread_id = ?
+        )`)
       const items = history.prepare(`
         SELECT item_json, created_at_ms FROM thread_items
         WHERE thread_id = ? AND item_type IN ('userMessage','agentMessage','exitedReviewMode')
@@ -36,6 +43,7 @@ export async function codex(home, run) {
           branch: row.git_branch, exec: row.source === 'exec', model: row.model,
           title: row.name || names.get(row.id) || row.title,
           created: row.created_at * 1000, updated: row.updated_at * 1000,
+          lastActivity: row.archived ? activity.get(row.id, row.id).time : null,
           archived: row.archived ? (row.archived_at ?? row.updated_at) * 1000 : null,
           messages() {
             const result = []
