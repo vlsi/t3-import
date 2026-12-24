@@ -6,8 +6,8 @@ import { targetStatus } from './activity.js'
 import { canonical, locateProjects } from './projects.js'
 import { reportSkipped } from './source.js'
 
-const MIN_SCHEMA = 133
-const MAX_SCHEMA = 176
+const MIN_SCHEMA = 133 // T3 Code 0.1.15
+const MAX_SCHEMA = 176 // T3 Code 0.1.18-nightly.20261222.6614; the 0.1.17 release is at 164
 // T3 Code's own defaults, for sessions whose source names no model. T3 Code gives a thread without
 // a selection its Codex default, so Codex needs no entry.
 const DEFAULT_MODELS = { antigravity: 'antigravity-default', claudeAgent: 'claude-opus-5-5' }
@@ -109,6 +109,7 @@ export async function migrate(source, options) {
       try { messages = await s.messages() }
       catch (error) { reportSkipped(s.id, error); totals.skipped++; continue }
       if (!messages.length) { totals.empty++; console.error('No messages:', s.id); continue }
+      // The Antigravity reader may learn the archive date only from the transcript.
       if (s.archived != null && s.archived < options.cutoff) continue
       const status = targetStatus(s, options, now, messages)
       if (status.settled != null) totals.settled++

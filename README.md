@@ -3,8 +3,9 @@
 Bring local Codex, Claude Code, and Antigravity conversations into T3 Code. Sessions from linked Git worktrees share
 one project in the sidebar. The importer runs locally with Node.js 24 or later and Git. It has no npm dependencies.
 
-Tested on macOS with Node.js 26 and T3 Code 0.1.15–0.1.16. The importer checks for SQLite migrations 133–176 and refuses
-other versions. It writes to internal T3 tables, so try a copy of your profile first.
+Tested on macOS with Node.js 26 and T3 Code 0.1.15, 0.1.16, 0.1.17 and 0.1.18-nightly.20261222.6614. The importer
+accepts SQLite migrations 133–176, which cover these versions, and refuses others, such as later nightly builds.
+It writes to internal T3 tables, so try a copy of your profile first.
 
 ## Preview
 
@@ -16,8 +17,9 @@ node src/cli.js claude --list
 node src/cli.js antigravity --list
 ```
 
-The default mode reads both profiles and reports how many threads and messages would be imported.
-Review the project paths, new project count, empty histories and unresolved workspaces before applying.
+The default mode reads the selected profile and reports how many threads and messages would be imported.
+Review the project paths, new project count, empty histories, skipped sessions and unresolved workspaces before
+applying. A skipped session is one whose history is missing or incomplete; the output gives the reason for each.
 The Claude reader scans all top-level session logs even when you select a single project.
 
 ## Import
@@ -63,13 +65,16 @@ It does not append messages or change the archive status of previously imported 
   the latest copy of a duplicated session ID. Malformed logs are reported and skipped.
 - Antigravity reads top-level conversations from `conversation_summaries.db` and streams
   `brain/<id>/.system_generated/logs/transcript_full.jsonl`, excluding subagents, tool outputs, and system events.
-  It falls back to `transcript.jsonl` when neither imported message content nor user media is truncated, and resolves
-  sibling `app_data_dir` profiles such as `antigravity-cli` for transcripts and annotations. Title overrides and
-  archive state come from `annotations/<id>.pbtxt` (including `archival_status_timestamp`, with explicit
+  It falls back to `transcript.jsonl` when neither imported message content nor user media is truncated, and skips the
+  conversation otherwise. When the source directory has no transcript of a conversation, the importer also looks in the
+  sibling profile that the database names, such as `antigravity-cli`. If you have only the Antigravity CLI, pass
+  `--source-home "$HOME/.gemini/antigravity-cli"`. Title overrides and archive state come from
+  `annotations/<id>.pbtxt` (including `archival_status_timestamp`, with explicit
   `archived: false` overriding stale search-index entries) and `conversations_fts`. Conversations without a workspace
   URI report their `project_id` (such as `outside-of-project`) as an unresolved workspace unless mapped with `--map`.
-- All three readers import text history. Images and media become placeholders. Tool calls, reasoning, file changes and
-  provider resume bindings are outside the import. Continuing a thread in T3 can start a new provider session.
+- All three readers import text history. Images become placeholders, and so do other Antigravity attachments. Tool calls,
+  reasoning, file changes and provider resume bindings are outside the import. Continuing a thread in T3 can start a new
+  provider session. A session with no recorded model gets T3 Code's default model for its provider.
 
 ### CLI inactivity
 
