@@ -8,8 +8,8 @@ import { reportSkipped } from './source.js'
 
 const MIN_SCHEMA = 133 // T3 Code 0.1.15
 const MAX_SCHEMA = 176 // T3 Code 0.1.18-nightly.20261222.6614; the 0.1.17 release is at 164
-// T3 Code's own defaults, for sessions whose source names no model. T3 Code gives a thread without
-// a selection its Codex default, so Codex needs no entry.
+// The defaults of the T3 Code 0.1.15 to 0.1.17 releases, for sessions whose source names no
+// model. T3 Code gives a thread without a selection its Codex default, so Codex needs no entry.
 const DEFAULT_MODELS = { antigravity: 'antigravity-default', claudeAgent: 'claude-opus-5-5' }
 const iso = time => new Date(time).toISOString()
 

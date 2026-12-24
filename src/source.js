@@ -1,6 +1,6 @@
 import { createReadStream, existsSync } from 'node:fs'
 
-/** A session whose history is missing or incomplete. The message is the reason shown to the user. */
+/** A session whose history cannot be read in full. The message is the reason shown to the user. */
 export class UnreadableSession extends Error {}
 
 /** Prints why a session was skipped. Rethrows any error other than {@link UnreadableSession}. */

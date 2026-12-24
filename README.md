@@ -19,7 +19,7 @@ node src/cli.js antigravity --list
 
 The default mode reads the selected profile and reports how many threads and messages would be imported.
 Review the project paths, new project count, empty histories, skipped sessions and unresolved workspaces before
-applying. A skipped session is one whose history is missing or incomplete; the output gives the reason for each.
+applying. A skipped session is one whose history cannot be read in full; the output gives the reason for each.
 The Claude reader scans all top-level session logs even when you select a single project.
 
 ## Import
@@ -62,7 +62,8 @@ It does not append messages or change the archive status of previously imported 
   `--unarchive-days 14` imports recent archives as active and older ones as archived. T3 excludes archived
   messages from search. Choose either `--unarchive-days` or `--settle-months`. Neither changes the source.
 - Claude Code reads UUID-named JSONL files under `projects/*/`, ignores sidechains and tool results, and uses
-  the latest copy of a duplicated session ID. Malformed logs are reported and skipped.
+  the latest copy of a duplicated session ID. Malformed logs and logs with undated messages are reported
+  and skipped.
 - Antigravity reads top-level conversations from `conversation_summaries.db` and streams
   `brain/<id>/.system_generated/logs/transcript_full.jsonl`, excluding subagents, tool outputs, and system events.
   It falls back to `transcript.jsonl` when neither imported message content nor user media is truncated, and skips the
@@ -74,7 +75,8 @@ It does not append messages or change the archive status of previously imported 
   URI report their `project_id` (such as `outside-of-project`) as an unresolved workspace unless mapped with `--map`.
 - All three readers import text history. Images become placeholders, and so do other Antigravity attachments. Tool calls,
   reasoning, file changes and provider resume bindings are outside the import. Continuing a thread in T3 can start a new
-  provider session. A session with no recorded model gets T3 Code's default model for its provider.
+  provider session. A session with no recorded model gets the default model that T3 Code 0.1.17 uses
+  for its provider.
 
 ### CLI inactivity
 
