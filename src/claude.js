@@ -1,18 +1,7 @@
 import { readDesktop } from './desktop.js'
-import { createReadStream } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-
-async function* jsonLines(path) {
-  let pending = ''
-  for await (const chunk of createReadStream(path, { encoding: 'utf8', highWaterMark: 512 * 1024 })) {
-    const lines = chunk.split('\n')
-    lines[0] = pending + lines[0]
-    pending = lines.pop()
-    yield* lines
-  }
-  if (pending) yield pending
-}
+import { jsonRows, reportSkipped, requireSource } from './source.js'
 
 function contentText(content) {
   if (typeof content === 'string') return content
@@ -24,22 +13,14 @@ function contentText(content) {
   }).join('\n')
 }
 
+/** @throws {UnreadableSession} when the log is malformed */
 export async function readClaude(path) {
   const id = basename(path, '.jsonl')
   const messages = []
   const seen = new Set()
   const entrypoints = new Set()
   let custom, generated, cwd, branch, model
-  let number = 0
-  for await (const line of jsonLines(path)) {
-    number++
-    if (!line.trim()) continue
-    let row
-    try { row = JSON.parse(line) }
-    catch {
-      console.error('Skipping malformed Claude session:', path + ':' + number)
-      return null
-    }
+  for await (const { row, at } of jsonRows(path)) {
     if (row.type === 'custom-title') custom = row.customTitle
     if (row.type === 'ai-title') generated = row.aiTitle
     if (row.entrypoint && (row.type === 'user' || row.type === 'assistant')) {
@@ -52,7 +33,7 @@ export async function readClaude(path) {
     const text = contentText(row.message?.content)
     if (!text.trim() || /^<(local-command-|command-name>|system-reminder>)/.test(text)) continue
     const time = Date.parse(row.timestamp)
-    if (!Number.isFinite(time)) throw Error('Invalid timestamp at ' + path + ':' + number)
+    if (!Number.isFinite(time)) throw Error('Invalid timestamp at ' + at)
     cwd = row.cwd || cwd
     branch = row.gitBranch || branch
     if (row.type === 'assistant' && row.message.model && row.message.model !== '<synthetic>') {
@@ -70,7 +51,7 @@ export async function readClaude(path) {
 }
 
 export async function claude(home, run, desktop) {
-  const root = join(home, 'projects')
+  const root = requireSource(join(home, 'projects'))
   const sessions = new Map()
   let empty = 0
   for (const dir of await readdir(root, { withFileTypes: true })) {
@@ -78,7 +59,9 @@ export async function claude(home, run, desktop) {
     const directory = join(root, dir.name)
     for (const f of await readdir(directory, { withFileTypes: true })) {
       if (!f.isFile() || !/^[a-f0-9-]{36}\.jsonl$/i.test(f.name)) continue
-      const session = await readClaude(join(directory, f.name))
+      let session
+      try { session = await readClaude(join(directory, f.name)) }
+      catch (error) { reportSkipped(basename(f.name, '.jsonl'), error); continue }
       if (!session) { empty++; continue }
       const previous = sessions.get(session.id)
       const latest = previous && previous.updated >= session.updated ? previous : session

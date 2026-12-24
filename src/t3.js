@@ -4,6 +4,7 @@ import { basename, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { targetStatus } from './activity.js'
 import { canonical, locateProjects } from './projects.js'
+import { reportSkipped } from './source.js'
 
 const MIN_SCHEMA = 133
 const MAX_SCHEMA = 176
@@ -76,7 +77,7 @@ export async function migrate(source, options) {
     }
     source = Array.from(source)
     locateProjects(source, projects.keys(), options.maps, options.repos)
-    const totals = { imported: 0, settled: 0, archived: 0, unarchived: 0, messages: 0, existing: 0, empty: 0, unresolved: 0, newProjects: 0 }
+    const totals = { imported: 0, settled: 0, archived: 0, unarchived: 0, messages: 0, existing: 0, empty: 0, skipped: 0, unresolved: 0, newProjects: 0 }
     const counts = new Map()
     let snapshot
     const known = db.prepare(`SELECT 1 FROM projection_threads WHERE thread_id = ?
@@ -94,7 +95,9 @@ export async function migrate(source, options) {
         continue
       }
       if (known.get(s.id, s.id, s.id)) { totals.existing++; continue }
-      const messages = await s.messages()
+      let messages
+      try { messages = await s.messages() }
+      catch (error) { reportSkipped(s.id, error); totals.skipped++; continue }
       if (!messages.length) { totals.empty++; console.error('No messages:', s.id); continue }
       if (s.archived != null && s.archived < options.cutoff) continue
       const status = targetStatus(s, options, now, messages)

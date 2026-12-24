@@ -24,12 +24,8 @@ export function targetStatus(session, options, now, messages = []) {
   const archived = session.archived
   if (session.exec && options.exec === 'archive') return { archived: archived ?? session.updated }
   if (archived == null) {
-    const lastMessage = messages.at(-1)
-    if (!session.cli || !lastMessage || lastMessage.undated || !Number.isFinite(lastMessage.time)) return {}
-    const last = messages.reduce(
-      (time, message) => Number.isFinite(message.time) ? Math.max(time, message.time) : time,
-      -Infinity
-    )
+    if (!session.cli) return {}
+    const last = messages.reduce((time, message) => Math.max(time, message.time), -Infinity)
     return cliStatus(last, options, now)
   }
   if (options.activateSince != null) {

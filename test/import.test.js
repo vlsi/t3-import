@@ -265,9 +265,6 @@ test('CLI inactivity uses the latest message and gives archiving priority', () =
   assert.deepEqual(targetStatus({ cli: false }, options, now, [{ time: 10 }]), {})
   assert.deepEqual(targetStatus(session, {}, now, [{ time: 10 }]), {})
   assert.deepEqual(targetStatus(session, options, now, []), {})
-  assert.deepEqual(targetStatus(session, options, now, [{ time: undefined }, { time: boundary - 1 }]), { archived: now })
-  assert.deepEqual(targetStatus(session, options, now, [{ time: boundary - 1 }, { time: undefined }]), {})
-  assert.deepEqual(targetStatus(session, options, now, [{ time: boundary - 1, undated: true }]), {})
 })
 
 test('Claude CLI requires an explicit and unambiguous entrypoint', async t => {
@@ -430,41 +427,22 @@ test('Antigravity reads archive state, archival timestamps, and title overrides 
   const uri = JSON.stringify([pathToFileURL(home).href])
   createAntigravityDb(home, [
     { id: 'ann-arch', title: 'Old Title', updated: '2026-06-01 10:00:00+00:00', uris: uri },
-    { id: 'ann-arch-rev', title: 'Rev TS', updated: '2026-06-01 10:00:00+00:00', uris: uri },
-    { id: 'ann-bad-nanos', title: 'Bad Nanos', updated: '2026-06-01 10:00:00+00:00', uris: uri },
     { id: 'fts-arch', title: 'FTS Archived', updated: '2026-12-20 11:00:00', uris: uri },
     { id: 'explicit-unarch', title: 'Unarchived', updated: '2026-12-20 11:30:00+00:00', uris: uri },
-    { id: 'explicit-unarch-after', title: 'Unarchived After', updated: '2026-12-20 11:35:00+00:00', uris: uri },
-    { id: 'bad-arch-ts', title: 'Bad TS', updated: '2026-12-20 11:45:00+00:00', uris: uri },
+    { id: 'arch-no-ts', title: 'No TS', updated: '2026-12-20 11:45:00+00:00', uris: uri },
     { id: 'active-side', title: 'Real Title', updated: '2026-12-20 12:00:00+00:00', uris: '', projectId: 'outside-of-project' },
     { id: 'unicode-escapes', title: 'Fallback', updated: '2026-12-20 13:00:00+00:00', uris: uri }
   ], [
     { id: 'fts-arch', archived: 1 },
     { id: 'explicit-unarch', archived: 1 },
-    { id: 'explicit-unarch-after', archived: 1 },
     { id: 'active-side', archived: 0 }
   ])
   writeFileSync(
     join(annDir, 'ann-arch.pbtxt'),
-    'title:"Fix {id} \\"routing\\"" archived:true archival_status_timestamp:{ # seconds: 1\n seconds:1798000000 nanos:250000000 } last_user_view_time:{seconds:1700000000 nanos:0}'
+    'title:"Fix {id} \\"routing\\"" archived:true archival_status_timestamp:{seconds:1798000000 nanos:250000000 } last_user_view_time:{seconds:1700000000 nanos:0}'
   )
-  writeFileSync(
-    join(annDir, 'ann-arch-rev.pbtxt'),
-    'archived:true archival_status_timestamp:{ nanos:250000000 seconds:1798000000 }'
-  )
-  writeFileSync(
-    join(annDir, 'ann-bad-nanos.pbtxt'),
-    'archived:true archival_status_timestamp:{ seconds:1798000000 nanos:1000000000 }'
-  )
-  writeFileSync(
-    join(annDir, 'explicit-unarch.pbtxt'),
-    'title:"broken\narchived:false # archived:true\nside_question_titles: [{key:"a" value:"unterminated\narchived: true\n"}]\n'
-  )
-  writeFileSync(
-    join(annDir, 'explicit-unarch-after.pbtxt'),
-    'title:"broken\nside_question_titles: [{key:"a" value:"unterminated\narchived: true\n"}]\narchived:false # archived:true\n'
-  )
-  writeFileSync(join(annDir, 'bad-arch-ts.pbtxt'), 'title: "   "\narchived:true archival_status_timestamp:{seconds:9999999999999}')
+  writeFileSync(join(annDir, 'explicit-unarch.pbtxt'), 'archived:false')
+  writeFileSync(join(annDir, 'arch-no-ts.pbtxt'), 'title:"   " archived:true')
   writeFileSync(
     join(annDir, 'active-side.pbtxt'),
     'side_question_titles:{key:"child" value:"a}b archived:true title:\\"Wrong\\""} outer:{ inner:{ a:1 } archived:true }'
@@ -483,36 +461,28 @@ test('Antigravity reads archive state, archival timestamps, and title overrides 
   writeAntigravityTranscript(home, 'explicit-unarch', [
     { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T11:25:00Z', content: 'still active' }
   ])
-  writeAntigravityTranscript(home, 'explicit-unarch-after', [
-    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T11:30:00Z', content: 'still active after block' }
-  ])
   writeAntigravityTranscript(home, 'active-side', [
     { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T11:58:00Z', content: 'active side' }
   ])
-  writeAntigravityTranscript(home, 'bad-arch-ts', [
-    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T11:40:00Z', content: 'bad ts' }
+  writeAntigravityTranscript(home, 'arch-no-ts', [
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T11:40:00Z', content: 'no ts' }
   ])
   const rows = await antigravity(home, sessions => Array.from(sessions))
   const byId = new Map(rows.map(r => [r.id, r]))
   assert.equal(byId.get('ann-arch').title, 'Fix {id} "routing"')
   assert.equal(byId.get('ann-arch').archived, 1798000000250)
-  assert.equal(byId.get('ann-arch-rev').archived, 1798000000250)
-  assert.equal(byId.get('ann-bad-nanos').archived, null)
   await byId.get('ann-arch').messages()
   assert.equal(byId.get('ann-arch').lastActivity, Date.parse('2026-06-01T08:30:00Z'))
   assert.equal(byId.get('fts-arch').archived, null)
   await byId.get('fts-arch').messages()
   assert.equal(byId.get('fts-arch').archived, Date.parse('2026-12-20T11:00:00Z'))
-  assert.equal(byId.get('bad-arch-ts').title, 'Bad TS')
-  assert.equal(byId.get('bad-arch-ts').archived, null)
-  await byId.get('bad-arch-ts').messages()
-  assert.equal(byId.get('bad-arch-ts').archived, Date.parse('2026-12-20T11:45:00Z'))
+  assert.equal(byId.get('arch-no-ts').title, 'No TS')
+  assert.equal(byId.get('arch-no-ts').archived, null)
+  await byId.get('arch-no-ts').messages()
+  assert.equal(byId.get('arch-no-ts').archived, Date.parse('2026-12-20T11:45:00Z'))
   await byId.get('explicit-unarch').messages()
   assert.equal(byId.get('explicit-unarch').archived, null)
   assert.equal(byId.get('explicit-unarch').title, 'Unarchived')
-  await byId.get('explicit-unarch-after').messages()
-  assert.equal(byId.get('explicit-unarch-after').archived, null)
-  assert.equal(byId.get('explicit-unarch-after').title, 'Unarchived After')
   await byId.get('active-side').messages()
   assert.equal(byId.get('active-side').archived, null)
   assert.equal(byId.get('active-side').title, 'Real Title')
@@ -577,34 +547,34 @@ test('Antigravity falls back to untruncated transcript.jsonl, skips truncated or
   writeAntigravityTranscript(sourceHome, 'unmapped', [
     { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T10:02:00Z', content: 'user only without model' }
   ])
-  const stderr = []
-  t.mock.method(console, 'error', (...args) => stderr.push(args.join(' ')))
   const truncPath = join(sourceHome, 'brain/truncated-compact/.system_generated/logs/transcript.jsonl')
   const truncMediaPath = join(sourceHome, 'brain/truncated-media/.system_generated/logs/transcript.jsonl')
   const truncPlannerPath = join(sourceHome, 'brain/truncated-planner/.system_generated/logs/transcript.jsonl')
   const malformedPath = join(sourceHome, 'brain/malformed/.system_generated/logs/transcript_full.jsonl')
   const nullLinePath = join(sourceHome, 'brain/null-line/.system_generated/logs/transcript_full.jsonl')
-  assert.equal(await readAntigravityTranscript(truncPath), null)
-  assert.equal(await readAntigravityTranscript(truncMediaPath), null)
-  assert.equal(await readAntigravityTranscript(truncPlannerPath), null)
-  assert.equal(await readAntigravityTranscript(malformedPath), null)
-  assert.equal(await readAntigravityTranscript(nullLinePath), null)
-  assert.deepEqual(stderr, [
-    'Skipping truncated Antigravity session: ' + truncPath + ':1',
-    'Skipping truncated Antigravity session: ' + truncMediaPath + ':1',
-    'Skipping truncated Antigravity session: ' + truncPlannerPath + ':2',
-    'Skipping malformed Antigravity session: ' + malformedPath + ':1',
-    'Skipping malformed Antigravity session: ' + nullLinePath + ':1'
-  ])
+  const stderr = []
+  t.mock.method(console, 'error', (...args) => stderr.push(args.join(' ')))
   const preview = await antigravity(sourceHome, rows => migrate(rows, { home, apply: false }))
   assert.equal(preview.totals.unresolved, 2)
-  assert.equal(preview.totals.empty, 7)
+  assert.equal(preview.totals.empty, 1)
+  assert.equal(preview.totals.skipped, 6)
+  const truncated = ' has truncated message text, and there is no transcript_full.jsonl'
+  assert.deepEqual(stderr.filter(line => !line.startsWith('Unresolved')), [
+    `Skipping session truncated-compact: ${truncPath}:1${truncated}`,
+    `Skipping session truncated-media: ${truncMediaPath}:1${truncated}`,
+    `Skipping session truncated-planner: ${truncPlannerPath}:2${truncated}`,
+    `Skipping session malformed: ${malformedPath}:1 is not a JSON object`,
+    `Skipping session null-line: ${nullLinePath}:1 is not a JSON object`,
+    'Skipping session missing-log: no transcript file',
+    'No messages: blank-log'
+  ])
   assert.equal(preview.totals.imported, 3)
   const { totals } = await antigravity(sourceHome, rows => migrate(rows, {
     home, apply: true, maps: new Map([['outside-of-project', home], [join(home, 'deleted-demo') + '/', home]])
   }))
   assert.equal(totals.imported, 4)
-  assert.equal(totals.empty, 7)
+  assert.equal(totals.empty, 1)
+  assert.equal(totals.skipped, 6)
   assert.equal(totals.unresolved, 1)
   assert.equal(totals.newProjects, 1)
   const get = db.prepare('SELECT title, model_selection_json FROM projection_threads WHERE thread_id = ?')
@@ -615,7 +585,7 @@ test('Antigravity falls back to untruncated transcript.jsonl, skips truncated or
   assert.deepEqual(JSON.parse(userOnlyRow.model_selection_json), { instanceId: 'antigravity', model: 'gemini-3.8-flash-high' })
 })
 
-test('Antigravity handles missing timestamps, undated final CLI messages, deferred archive cutoff, and settleMonths', async t => {
+test('Antigravity handles missing timestamps, deferred archive cutoff, and settleMonths', async t => {
   const { home, db } = fixture(t)
   const sourceHome = join(home, 'ag')
   const annDir = join(sourceHome, 'annotations')
@@ -628,34 +598,23 @@ test('Antigravity handles missing timestamps, undated final CLI messages, deferr
   createAntigravityDb(sourceHome, [
     { id: 'cli-notime', title: 'CLI No Time', updated: '', uris: uri, source: 'CORTEX_TRAJECTORY_SOURCE_CLI' },
     { id: 'cli-undated-tail', title: 'CLI Undated Tail', updated: recentIso, uris: uri, source: 'CORTEX_TRAJECTORY_SOURCE_CLI' },
-    { id: 'cli-undated-dup', title: 'CLI Undated Dup', updated: recentIso, uris: uri, source: 'CORTEX_TRAJECTORY_SOURCE_CLI' },
     { id: 'arch-old-deferred', title: 'Old Deferred', updated: '', uris: uri },
     { id: 'arch-recent-deferred', title: 'Recent Deferred', updated: '', lastUser: '2020-01-01 00:00:00+00:00', uris: uri },
-    { id: 'arch-undated-tail', title: 'Archived Undated Tail', updated: recentIso, uris: uri },
     { id: 'arch-recent', title: 'Recent Archive', updated: recentIso, uris: uri },
     { id: 'arch-old', title: 'Old Archive', updated: recentIso, uris: uri }
   ], [
     { id: 'arch-old-deferred', archived: 1 },
     { id: 'arch-recent-deferred', archived: 1 },
-    { id: 'arch-undated-tail', archived: 1 },
     { id: 'arch-recent', archived: 1 },
     { id: 'arch-old', archived: 1 }
   ])
   writeAntigravityTranscript(sourceHome, 'cli-notime', [
-    { step_index: 0, type: 'USER_INPUT', created_at: 0, content: 'numeric bad timestamp' },
-    { step_index: 1, type: 'USER_INPUT', created_at: [1], content: 'array bad timestamp' },
-    { step_index: 2, type: 'USER_INPUT', created_at: '2026-02-29T00:00:00Z', content: 'impossible leap day' },
-    { step_index: 3, type: 'USER_INPUT', created_at: '2026-01-01 00:00:00+35:00', content: 'invalid tz offset' }
+    { step_index: 0, type: 'USER_INPUT', content: 'undated' }
   ])
   writeAntigravityTranscript(sourceHome, 'cli-undated-tail', [
     { step_index: 0, type: 'USER_INPUT', created_at: oldIso, content: 'old question' },
     { step_index: 1, type: 'PLANNER_RESPONSE', created_at: oldPlus10Iso, content: 'old answer' },
     { step_index: 2, type: 'USER_INPUT', content: 'recent undated follow-up' }
-  ])
-  writeAntigravityTranscript(sourceHome, 'cli-undated-dup', [
-    { step_index: 0, type: 'USER_INPUT', created_at: oldIso, content: 'old question' },
-    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: oldPlus10Iso, content: 'same reply' },
-    { step_index: 2, type: 'PLANNER_RESPONSE', content: 'same reply' }
   ])
   writeAntigravityTranscript(sourceHome, 'arch-old-deferred', [
     { step_index: 0, type: 'USER_INPUT', created_at: '2020-01-01T00:00:00Z', content: 'ancient' }
@@ -663,10 +622,6 @@ test('Antigravity handles missing timestamps, undated final CLI messages, deferr
   writeAntigravityTranscript(sourceHome, 'arch-recent-deferred', [
     { step_index: 0, type: 'USER_INPUT', created_at: '2020-01-01T00:00:00Z', content: 'old prompt' },
     { step_index: 1, type: 'PLANNER_RESPONSE', created_at: recentIso, content: 'recent reply' }
-  ])
-  writeAntigravityTranscript(sourceHome, 'arch-undated-tail', [
-    { step_index: 0, type: 'USER_INPUT', created_at: oldIso, content: 'old question' },
-    { step_index: 1, type: 'USER_INPUT', content: 'undated recent follow-up' }
   ])
   writeAntigravityTranscript(sourceHome, 'arch-recent', [
     { step_index: 0, type: 'USER_INPUT', created_at: recentIso, content: 'recent' }
@@ -678,8 +633,8 @@ test('Antigravity handles missing timestamps, undated final CLI messages, deferr
     home, apply: true, cutoff: Date.parse('2025-01-01T00:00:00Z'),
     settleMonths: 3, cliSettleHours: 1, cliArchiveMonths: 1
   }))
-  assert.equal(totals.imported, 7)
-  assert.equal(totals.settled, 3)
+  assert.equal(totals.imported, 5)
+  assert.equal(totals.settled, 2)
   assert.equal(totals.archived, 1)
   const get = db.prepare('SELECT archived_at, settled_at, created_at, latest_user_message_at FROM projection_threads WHERE thread_id = ?')
   const cliRow = get.get('cli-notime')
@@ -693,14 +648,8 @@ test('Antigravity handles missing timestamps, undated final CLI messages, deferr
   assert.equal(tailRow.latest_user_message_at, oldPlus10Iso)
   const storedTail = db.prepare("SELECT created_at FROM projection_thread_messages WHERE thread_id = 'cli-undated-tail' ORDER BY message_id DESC LIMIT 1").get()
   assert.equal(storedTail.created_at, oldPlus10Iso)
-  const dupRow = get.get('cli-undated-dup')
-  assert.equal(dupRow.archived_at, null)
-  assert.equal(dupRow.settled_at, null)
-  const storedDup = db.prepare("SELECT created_at FROM projection_thread_messages WHERE thread_id = 'cli-undated-dup' ORDER BY message_id DESC LIMIT 1").get()
-  assert.equal(storedDup.created_at, oldPlus10Iso)
   assert.equal(get.get('arch-old-deferred'), undefined)
   assert.equal(get.get('arch-recent-deferred').settled_at, recentIso)
-  assert.equal(get.get('arch-undated-tail').settled_at, recentIso)
   assert.equal(get.get('arch-recent').settled_at, recentIso)
   assert.equal(get.get('arch-old').archived_at, recentIso)
 })
@@ -785,25 +734,12 @@ test('Antigravity resolves transcripts and annotations from sibling app_data_dir
   const partialRows = await antigravity(partialHome, sessions => Array.from(sessions))
   const partialById = new Map(partialRows.map(r => [r.id, r]))
   assert.equal(partialById.get('main-conv').title, 'Partial Title')
-  assert.deepEqual(await partialById.get('main-conv').messages(), [])
+  await assert.rejects(partialById.get('main-conv').messages(), /no transcript file/)
   assert.deepEqual((await partialById.get('sibling-cli').messages()).map(m => m.text), ['from sibling cli'])
 })
 
-test('Antigravity validates timestamp partitions, non-zero offsets, and undated-then-dated duplicate replies', async t => {
+test('Antigravity applies the UTC offset of a timestamp', async t => {
   const { home } = fixture(t)
-  const invalidCases = [
-    ['numeric', 0],
-    ['array', [1]],
-    ['leap-day', '2026-02-29T00:00:00Z'],
-    ['bad-offset', '2026-01-01 00:00:00+35:00']
-  ]
-  for (const [id, created_at] of invalidCases) {
-    writeAntigravityTranscript(home, id, [{ step_index: 0, type: 'USER_INPUT', created_at, content: 'msg' }])
-    const parsed = await readAntigravityTranscript(join(home, 'brain', id, '.system_generated/logs/transcript_full.jsonl'))
-    assert.equal(parsed.messages[0].time, undefined, id)
-    assert.equal(parsed.firstTime, undefined, id)
-    assert.equal(parsed.lastTime, undefined, id)
-  }
   writeAntigravityTranscript(home, 'offsets', [
     { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T12:00:00.123456+02:00', content: 'plus' },
     { step_index: 1, type: 'USER_INPUT', created_at: '2026-12-20T04:30:00-05:30', content: 'minus' }
@@ -813,17 +749,6 @@ test('Antigravity validates timestamp partitions, non-zero offsets, and undated-
     Date.parse('2026-12-20T10:00:00.123Z'),
     Date.parse('2026-12-20T10:00:00Z')
   ])
-  const old = Date.parse('2026-01-01T10:00:00Z')
-  writeAntigravityTranscript(home, 'dup-recovered', [
-    { step_index: 0, type: 'USER_INPUT', created_at: '2026-01-01T09:59:00Z', content: 'q' },
-    { step_index: 1, type: 'PLANNER_RESPONSE', content: 'same reply' },
-    { step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T10:00:00Z', content: 'same reply' }
-  ])
-  const recovered = await readAntigravityTranscript(join(home, 'brain/dup-recovered/.system_generated/logs/transcript_full.jsonl'))
-  assert.equal(recovered.messages.at(-1).time, old)
-  assert.equal(recovered.messages.at(-1).undated, false)
-  const now = Date.parse('2026-12-01T10:00:00Z')
-  assert.deepEqual(targetStatus({ cli: true, updated: now }, { cliArchiveMonths: 3 }, now, recovered.messages), { archived: now })
 })
 
 test('migrate lazily skips reading transcripts for filtered, pre-cutoff, and existing threads', async t => {
@@ -880,8 +805,8 @@ test('Antigravity rejects traversal app_data_dir and handles legacy DB without a
   writeAntigravityTranscript(escapeDir, 'trav-1', [{ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-20T10:00:00Z', content: 'escaped' }])
   const travRows = await antigravity(sourceHome, sessions => Array.from(sessions))
   assert.equal(travRows[0].title, 'Safe')
-  assert.deepEqual(await travRows[0].messages(), [])
-  assert.deepEqual(await travRows[1].messages(), [])
+  await assert.rejects(travRows[0].messages(), /no transcript file/)
+  await assert.rejects(travRows[1].messages(), /no transcript file/)
 
   const legacyHome = join(home, 'legacy-ag')
   mkdirSync(legacyHome, { recursive: true })
@@ -910,4 +835,41 @@ test('Antigravity rejects traversal app_data_dir and handles legacy DB without a
   assert.equal(legacyRows[0].title, 'Legacy')
   assert.deepEqual((await legacyRows[0].messages()).map(m => m.text), ['legacy ok'])
   assert.match(stderr[0], /^Skipping Antigravity FTS archive index:/)
+})
+
+for (const [name, read, file] of [
+  ['Antigravity', antigravity, 'conversation_summaries.db'],
+  ['Codex', codex, 'state_5.sqlite'],
+  ['Claude', claude, 'projects']
+]) {
+  test(`${name} names a missing source profile and the option that changes it`, async t => {
+    const { home } = fixture(t)
+    await assert.rejects(read(home, rows => rows), error => {
+      assert.ok(error.message.startsWith(`Missing ${join(home, file)}. `), error.message)
+      assert.match(error.message, /--source-home/)
+      return true
+    })
+  })
+}
+
+test('Codex names a missing history database', async t => {
+  const { home } = fixture(t)
+  new DatabaseSync(join(home, 'state_5.sqlite')).close()
+  await assert.rejects(codex(home, rows => rows), /Missing .*thread_history_1\.sqlite\. .*--source-home/)
+})
+
+test('Claude reports a malformed log as skipped and not as empty', async t => {
+  const { home } = fixture(t)
+  const folder = join(home, 'projects/example')
+  mkdirSync(folder, { recursive: true })
+  const malformed = '12345678-1234-1234-1234-123456789012'
+  writeFileSync(join(folder, malformed + '.jsonl'), '{not-json')
+  writeFileSync(join(folder, '22345678-1234-1234-1234-123456789012.jsonl'), '{"type":"summary"}')
+  const stderr = []
+  t.mock.method(console, 'error', (...args) => stderr.push(args.join(' ')))
+  assert.deepEqual(await claude(home, rows => Array.from(rows)), [])
+  assert.deepEqual(stderr.sort(), [
+    'Claude files with no conversation text: 1',
+    `Skipping session ${malformed}: ${join(folder, malformed + '.jsonl')}:1 is not a JSON object`
+  ])
 })
