@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { existsSync, readFileSync } from 'node:fs'
+import { requireSource } from './source.js'
 
 function userText(item) {
   return item.content.map(part => part.type === 'text' ? part.text : '[' + part.type + ']').join('\n')
@@ -16,10 +17,10 @@ export async function codex(home, run) {
       names.set(row.id, row.thread_name)
     }
   }
-  const state = new DatabaseSync(join(home, 'state_5.sqlite'), { readOnly: true })
+  const state = new DatabaseSync(requireSource(join(home, 'state_5.sqlite')), { readOnly: true })
   try {
     const sessions = []
-    const history = new DatabaseSync(join(home, 'thread_history_1.sqlite'), { readOnly: true })
+    const history = new DatabaseSync(requireSource(join(home, 'thread_history_1.sqlite')), { readOnly: true })
     try {
       const activity = history.prepare(`
         SELECT max(at_ms) AS time FROM (

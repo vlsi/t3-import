@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path'
 
 export function canonical(path) {
   return existsSync(path) ? realpathSync(path) : normalize(path)
@@ -68,8 +68,18 @@ export function locateProjects(sessions, projects, overrides = new Map(), repos)
       }
     }
   }
+  const normalizedOverrides = new Map(overrides)
+  for (const [k, v] of overrides) {
+    if (isAbsolute(k)) {
+      const norm = resolve(k)
+      if (!normalizedOverrides.has(norm)) normalizedOverrides.set(norm, v)
+    }
+  }
   for (const s of sessions) {
-    const override = overrides.get(s.cwd) ?? overrides.get(s.remote)
+    const override = normalizedOverrides.get(s.cwd)
+      ?? (s.cwd && isAbsolute(s.cwd) ? normalizedOverrides.get(resolve(s.cwd)) : undefined)
+      ?? normalizedOverrides.get(s.remote)
+      ?? normalizedOverrides.get(s.mapKey)
     if (override) {
       if (s.root !== override) delete s.worktree
       s.root = override
