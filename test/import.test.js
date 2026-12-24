@@ -837,6 +837,16 @@ test('Antigravity rejects traversal app_data_dir and handles legacy DB without a
   assert.match(stderr[0], /^Skipping Antigravity FTS archive index:/)
 })
 
+test('Antigravity excludes conversations marked non_top_level', async t => {
+  const { home } = fixture(t)
+  createAntigravityDb(home, [{ id: 'listed' }, { id: 'side-question' }])
+  const db = new DatabaseSync(join(home, 'conversation_summaries.db'))
+  db.exec(`ALTER TABLE conversation_summaries ADD COLUMN non_top_level NUMERIC NOT NULL DEFAULT 0;
+    UPDATE conversation_summaries SET non_top_level = 1 WHERE conversation_id = 'side-question'`)
+  db.close()
+  assert.deepEqual(await antigravity(home, rows => rows.map(row => row.id)), ['listed'])
+})
+
 for (const [name, read, file] of [
   ['Antigravity', antigravity, 'conversation_summaries.db'],
   ['Codex', codex, 'state_5.sqlite'],

@@ -142,11 +142,13 @@ export async function antigravity(home, run) {
     }
     const cols = new Set(db.prepare('PRAGMA table_info(conversation_summaries)').all().map(c => c.name))
     const appDataCol = cols.has('app_data_dir') ? 'app_data_dir' : "'' AS app_data_dir"
+    // Antigravity's own list hides these rows, such as side questions, even when they have no parent.
+    const topLevel = cols.has('non_top_level') ? 'AND non_top_level = 0' : ''
     const nonEmpty = value => typeof value === 'string' && value.trim() ? value : undefined
     const rows = db.prepare(`
       SELECT conversation_id, title, last_modified_time, workspace_uris, source, project_id, ${appDataCol}
       FROM conversation_summaries
-      WHERE coalesce(parent_conversation_id, '') = '' AND coalesce(nesting_depth, 0) = 0
+      WHERE coalesce(parent_conversation_id, '') = '' AND coalesce(nesting_depth, 0) = 0 ${topLevel}
       ORDER BY last_modified_time, conversation_id`).all()
     // Treat app_data_dir values owned by this home (including non-CLI "antigravity" rows in a backup copy)
     // as local so a copied profile never falls through to a live sibling directory.
