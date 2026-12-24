@@ -5,6 +5,8 @@ import { randomUUID } from 'node:crypto'
 import { targetStatus } from './activity.js'
 import { canonical, locateProjects } from './projects.js'
 
+const MIN_SCHEMA = 133
+const MAX_SCHEMA = 176
 const iso = time => new Date(time).toISOString()
 
 function createProject(db, root, now) {
@@ -28,7 +30,13 @@ function createProject(db, root, now) {
 function writeThread(db, project, s, messages) {
   const title = (s.title || messages[0].text).trim().replace(/\s+/g, ' ').slice(0, 150)
   const selection = s.model ? JSON.stringify({ instanceId: s.provider, model: s.model }) : null
-  const lastUser = messages.findLast(m => m.role === 'user')
+  let previous = 0
+  let lastUserTime = null
+  const rows = messages.map((m, i) => {
+    previous = Math.max(previous, Number.isFinite(m.time) && m.time ? m.time : s.created)
+    if (m.role === 'user') lastUserTime = previous
+    return { id: s.id + ':' + String(i).padStart(9, '0'), role: m.role, text: m.text, time: iso(previous) }
+  })
   db.prepare(`INSERT INTO projection_threads
     (thread_id, project_id, title, branch, worktree_path, created_at, updated_at, archived_at,
      settled_override, settled_at, runtime_mode, model_selection_json, latest_user_message_at)
@@ -36,15 +44,12 @@ function writeThread(db, project, s, messages) {
     .run(s.id, project, title, s.branch || null, s.worktree || null,
       iso(s.created), iso(s.updated), s.archived == null ? null : iso(s.archived),
       s.settled == null ? null : 'settled', s.settled == null ? null : iso(s.settled),
-      selection, lastUser ? iso(lastUser.time) : null)
+      selection, lastUserTime == null ? null : iso(lastUserTime))
   const insert = db.prepare(`INSERT INTO projection_thread_messages
     (thread_id, message_id, role, text, is_streaming, created_at, updated_at)
     VALUES (?, ?, ?, ?, 0, ?, ?)`)
-  let previous = 0
-  for (const [i, m] of messages.entries()) {
-    previous = Math.max(previous, m.time || s.created)
-    const time = iso(previous)
-    insert.run(s.id, s.id + ':' + String(i).padStart(9, '0'), m.role, m.text, time, time)
+  for (const row of rows) {
+    insert.run(s.id, row.id, row.role, row.text, row.time, row.time)
   }
 }
 
@@ -62,7 +67,9 @@ export async function migrate(source, options) {
     const revision = db.prepare('PRAGMA data_version')
     const initialVersion = revision.get().data_version
     const migration = db.prepare('SELECT max(migration_id) AS version FROM effect_sql_migrations').get()
-    if (migration.version !== 133) throw Error('Expected T3 schema 133, found ' + migration.version)
+    if (!Number.isInteger(migration?.version) || migration.version < MIN_SCHEMA || migration.version > MAX_SCHEMA) {
+      throw Error(`Expected T3 schema ${MIN_SCHEMA}..${MAX_SCHEMA}, found ${migration?.version}`)
+    }
     const projects = new Map()
     for (const p of db.prepare('SELECT * FROM projection_projects WHERE deleted_at IS NULL').iterate()) {
       projects.set(canonical(p.workspace_root), p.project_id)
@@ -83,12 +90,13 @@ export async function migrate(source, options) {
       if (options.project && s.root !== options.project) continue
       if (!s.root) {
         totals.unresolved++
-        console.error('Unresolved workspace:', s.cwd)
+        console.error('Unresolved workspace:', s.cwd ?? s.mapKey)
         continue
       }
       if (known.get(s.id, s.id, s.id)) { totals.existing++; continue }
-      const messages = s.messages()
+      const messages = await s.messages()
       if (!messages.length) { totals.empty++; console.error('No messages:', s.id); continue }
+      if (s.archived != null && s.archived < options.cutoff) continue
       const status = targetStatus(s, options, now, messages)
       if (status.settled != null) totals.settled++
       else if (status.archived != null) totals.archived++

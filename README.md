@@ -1,9 +1,9 @@
 # T3 history import
 
-Bring local Codex and Claude Code conversations into T3 Code. Sessions from linked Git worktrees share
+Bring local Codex, Claude Code, and Antigravity conversations into T3 Code. Sessions from linked Git worktrees share
 one project in the sidebar. The importer runs locally with Node.js 24 or later and Git. It has no npm dependencies.
 
-Tested on macOS with Node.js 26 and T3 Code 0.1.15. The importer checks for SQLite migration 133 and refuses
+Tested on macOS with Node.js 26 and T3 Code 0.1.15–0.1.16. The importer checks for SQLite migrations 133–176 and refuses
 other versions. It writes to internal T3 tables, so try a copy of your profile first.
 
 ## Preview
@@ -13,6 +13,7 @@ Start T3 Code once to initialize the target. Run these commands from the reposit
 ```sh
 node src/cli.js codex --list --repos "$HOME/Documents/code" --settle-months 3
 node src/cli.js claude --list
+node src/cli.js antigravity --list
 ```
 
 The default mode reads both profiles and reports how many threads and messages would be imported.
@@ -27,6 +28,7 @@ Add `--apply` to the preview command when you are ready. To limit the import to 
 ```sh
 node src/cli.js codex --project "$HOME/src/example" --apply
 node src/cli.js claude --project "$HOME/src/example" --apply
+node src/cli.js antigravity --project "$HOME/src/example" --apply
 ```
 
 Each write creates a private backup directory under T3's userdata directory and prints its location.
@@ -41,12 +43,13 @@ It does not append messages or change the archive status of previously imported 
 
 - Codex includes interactive CLI and editor conversations, including older records without a thread source.
   Subagents and `codex exec` are excluded by default. Use `--exec keep` or `--exec archive` to include exec.
-- Archived Codex conversations go to **Settled** by default. They remain searchable outside the active list.
+- Archived source conversations go to **Settled** by default. They remain searchable outside the active list.
   The original archive date becomes the settlement date. T3 applies its usual auto-settle rules to other threads.
   Choose **Archive thread** in T3 to remove a conversation from search later.
 - With `--settle-months 3`, only source archives whose last activity was at most three calendar months ago
   go to Settled. Older archives stay archived. The importer uses the last recorded Codex action or turn
-  completion, or Claude Desktop's last activity time. The exact anniversary still counts as recent.
+  completion, Claude Desktop's last activity time, or Antigravity's last transcript step (falling back to
+  the conversation's last modified time). The exact anniversary still counts as recent.
   The rule never archives an active source thread and does not run periodically.
 - To include Claude Desktop archive state, pass its session directory explicitly. On macOS, run
   `node src/cli.js claude --claude-desktop "$HOME/Library/Application Support/Claude/claude-code-sessions" --settle-months 3`.
@@ -58,12 +61,19 @@ It does not append messages or change the archive status of previously imported 
   messages from search. Choose either `--unarchive-days` or `--settle-months`. Neither changes the source.
 - Claude Code reads UUID-named JSONL files under `projects/*/`, ignores sidechains and tool results, and uses
   the latest copy of a duplicated session ID. Malformed logs are reported and skipped.
-- Both readers import text history. Images become placeholders. Tool calls, reasoning, file changes and provider
-  resume bindings are outside the import. Continuing a thread in T3 can start a new provider session.
+- Antigravity reads top-level conversations from `conversation_summaries.db` and streams
+  `brain/<id>/.system_generated/logs/transcript_full.jsonl`, excluding subagents, tool outputs, and system events.
+  It falls back to `transcript.jsonl` when neither imported message content nor user media is truncated, and resolves
+  sibling `app_data_dir` profiles such as `antigravity-cli` for transcripts and annotations. Title overrides and
+  archive state come from `annotations/<id>.pbtxt` (including `archival_status_timestamp`, with explicit
+  `archived: false` overriding stale search-index entries) and `conversations_fts`. Conversations without a workspace
+  URI report their `project_id` (such as `outside-of-project`) as an unresolved workspace unless mapped with `--map`.
+- All three readers import text history. Images and media become placeholders. Tool calls, reasoning, file changes and
+  provider resume bindings are outside the import. Continuing a thread in T3 can start a new provider session.
 
 ### CLI inactivity
 
-For either provider, add `--cli-settle-hours 0 --cli-archive-months 3` to settle even fresh CLI
+For any provider, add `--cli-settle-hours 0 --cli-archive-months 3` to settle even fresh CLI
 threads and archive those whose last message is more than three calendar months old. Use
 `--cli-settle-hours 2` to keep the first two hours active instead. Archiving takes priority.
 These opt-in rules apply once at import, only to threads without an explicit source archive.
@@ -71,6 +81,7 @@ They use the most recent imported message, including assistant responses.
 
 Codex must report `source=cli`. Claude logs must identify only the `cli` entrypoint.
 Pass `--claude-desktop` to exclude matching Desktop records even if their logs say CLI.
+Antigravity must report `source=CORTEX_TRAJECTORY_SOURCE_CLI`.
 
 ## Matching projects
 
@@ -84,6 +95,7 @@ Use repeatable mappings for ambiguous clones or renamed folders.
 ```sh
 node src/cli.js codex --map "https://github.com/example/repo.git=$HOME/src/repo" --list
 node src/cli.js claude --map "/old/location=$HOME/src/repo" --list
+node src/cli.js antigravity --map "outside-of-project=$HOME/src/repo" --list
 ```
 
 ## Data and recovery
@@ -92,6 +104,7 @@ node src/cli.js claude --map "/old/location=$HOME/src/repo" --list
 | --- | --- | --- |
 | Codex | `CODEX_HOME` or `~/.codex` | `state_5.sqlite`, `thread_history_1.sqlite`, optional `session_index.jsonl` |
 | Claude Code | `CLAUDE_CONFIG_DIR` or `~/.claude` | `projects/*/*.jsonl` |
+| Antigravity | `ANTIGRAVITY_HOME` or `~/.gemini/antigravity` | `conversation_summaries.db`, `brain/*/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl`), optional `annotations/*.pbtxt` |
 | T3 Code | `T3CODE_HOME` or `~/.t3` | `userdata/statev2.sqlite` |
 
 Override the input with `--source-home DIR` and the destination with `--t3-home DIR`.

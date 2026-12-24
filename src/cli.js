@@ -2,6 +2,7 @@
 import { parseArgs } from 'node:util'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { antigravity } from './antigravity.js'
 import { claude } from './claude.js'
 import { codex } from './codex.js'
 import { migrate } from './t3.js'
@@ -21,7 +22,7 @@ async function main() {
     }
   })
   if (args.help || !positionals.length) {
-    console.log(`Usage: t3-history-import <codex|claude> [options]
+    console.log(`Usage: t3-history-import <codex|claude|antigravity> [options]
 Preview by default. Stop T3 Code before --apply.
 Archived threads import as Settled and remain searchable.
   --apply             Back up statev2.sqlite and write the import
@@ -34,13 +35,15 @@ Archived threads import as Settled and remain searchable.
   --unarchive-days N  Instead import recent archives as active and older ones as archived
   --exec MODE         keep, archive or skip Codex exec threads (default skip)
   --repos PATH        Look for missing checkouts under PATH/{owner/}repo
-  --map FROM=PATH     Map a source cwd or Git URL to a project (repeatable)
+  --map FROM=PATH     Map a source cwd, Git URL, or project ID to a project (repeatable)
   --list              Show counts by project
   --source-home PATH  Override source data directory
   --t3-home PATH      Override T3 data directory`)
     return
   }
-  if (positionals.length !== 1 || !['codex','claude'].includes(positionals[0])) throw Error('Expected codex or claude')
+  if (positionals.length !== 1 || !['codex','claude','antigravity'].includes(positionals[0])) {
+    throw Error('Expected codex, claude, or antigravity')
+  }
   for (const [name, value] of Object.entries(args)) {
     if (typeof value === 'string' && !value.trim()) throw Error('Missing value for --' + name)
   }
@@ -76,9 +79,12 @@ Archived threads import as Settled and remain searchable.
     cliSettleHours: threshold('cli-settle-hours'), cliArchiveMonths: threshold('cli-archive-months'),
     settleMonths, cutoff: since('archive-days'), activateSince: since('unarchive-days')
   }
-  const [read, defaultHome] = positionals[0] === 'codex'
-    ? [codex, process.env.CODEX_HOME || join(homedir(), '.codex')]
-    : [claude, process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')]
+  const sources = {
+    codex: [codex, process.env.CODEX_HOME || join(homedir(), '.codex')],
+    claude: [claude, process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')],
+    antigravity: [antigravity, process.env.ANTIGRAVITY_HOME || join(homedir(), '.gemini', 'antigravity')]
+  }
+  const [read, defaultHome] = sources[positionals[0]]
   const home = args['source-home'] || defaultHome
   const { totals, counts } = await read(home, rows => migrate(rows, options), args['claude-desktop'])
   if (args.list) for (const [root, count] of counts) console.log(count, root)
