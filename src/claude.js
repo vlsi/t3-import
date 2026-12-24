@@ -30,15 +30,16 @@ export async function readClaude(path) {
     if (row.type !== 'user' && row.type !== 'assistant') continue
     if (row.uuid && seen.has(row.uuid)) continue
     if (row.uuid) seen.add(row.uuid)
+    // A reply can consist of tool calls alone, so the model is read before rows without text are dropped.
+    if (row.type === 'assistant' && row.message?.model && row.message.model !== '<synthetic>') {
+      model = row.message.model
+    }
     const text = contentText(row.message?.content)
     if (!text.trim() || /^<(local-command-|command-name>|system-reminder>)/.test(text)) continue
     const time = Date.parse(row.timestamp)
     if (!Number.isFinite(time)) throw Error('Invalid timestamp at ' + at)
     cwd = row.cwd || cwd
     branch = row.gitBranch || branch
-    if (row.type === 'assistant' && row.message.model && row.message.model !== '<synthetic>') {
-      model = row.message.model
-    }
     messages.push({ time, role: row.type, text })
   }
   if (!messages.length) return null

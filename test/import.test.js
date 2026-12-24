@@ -159,6 +159,19 @@ test('Claude keeps Unicode line separators and drops tools, thinking and sidecha
   assert.deepEqual((await readClaude(path)).messages().map(m => m.text), ['a\u2028b', 'answer'])
 })
 
+for (const [name, reply, expected] of [
+  ['takes the model from a reply that holds only tool calls', { model: 'claude-haiku-5-5', content: [{ type: 'tool_use' }] }, 'claude-haiku-5-5'],
+  ['leaves the model unset when no reply names one', { content: 'answer' }, undefined]
+]) {
+  test('Claude ' + name, async t => {
+    const { home } = fixture(t)
+    const path = join(home, 'thread.jsonl')
+    const row = { type: 'user', cwd: home, timestamp: new Date(0), message: { content: 'question' } }
+    writeFileSync(path, [row, { ...row, type: 'assistant', message: reply }].map(row => JSON.stringify(row)).join('\n'))
+    assert.equal((await readClaude(path)).model, expected)
+  })
+}
+
 test('Codex reads projected messages in rollout order and excludes subagents', async t => {
   const { home } = fixture(t)
   const state = new DatabaseSync(join(home, 'state_5.sqlite'))
