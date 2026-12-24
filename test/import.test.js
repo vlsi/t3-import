@@ -900,6 +900,23 @@ test('Claude reports a malformed log as skipped and not as empty', async t => {
   ])
 })
 
+test('an unresolved workspace names the session and the --map that resolves it', async t => {
+  const { home, session } = fixture(t)
+  const stderr = []
+  t.mock.method(console, 'error', (...args) => stderr.push(args.join(' ')))
+  const gone = '/gone/.codex/worktrees/1/repo'
+  await migrate([
+    { ...session, id: 'by-path', cwd: gone },
+    { ...session, id: 'by-project', cwd: undefined, mapKey: 'outside-of-project' },
+    { ...session, id: 'by-nothing', cwd: undefined }
+  ], { home })
+  assert.deepEqual(stderr, [
+    `Unresolved workspace: ${gone} (session by-path). To import it, add --map "${gone}=PATH"`,
+    'Unresolved workspace: project outside-of-project (session by-project). To import it, add --map "outside-of-project=PATH"',
+    'Unresolved workspace: none recorded (session by-nothing)'
+  ])
+})
+
 test('a session without a recorded model gets the T3 Code default for its provider', async t => {
   const { home, session, db } = fixture(t)
   await migrate([

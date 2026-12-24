@@ -58,6 +58,12 @@ function writeThread(db, project, s, messages) {
   }
 }
 
+function unresolvedMessage(s) {
+  const key = s.cwd ?? s.mapKey
+  if (!key) return `Unresolved workspace: none recorded (session ${s.id})`
+  return `Unresolved workspace: ${s.cwd ? '' : 'project '}${key} (session ${s.id}). To import it, add --map "${key}=PATH"`
+}
+
 function checkClosed(dir) {
   if (existsSync(join(dir, 'server-runtime.json'))) throw Error('Stop T3 Code before importing')
 }
@@ -95,7 +101,7 @@ export async function migrate(source, options) {
       if (options.project && s.root !== options.project) continue
       if (!s.root) {
         totals.unresolved++
-        console.error('Unresolved workspace:', s.cwd ?? s.mapKey)
+        console.error(unresolvedMessage(s))
         continue
       }
       if (known.get(s.id, s.id, s.id)) { totals.existing++; continue }
