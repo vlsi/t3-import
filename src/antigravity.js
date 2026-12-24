@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { jsonRows, requireSource, UnreadableSession } from './source.js'
 
 const USER_REQUEST = /^\s*<USER_REQUEST>\r?\n?([\s\S]*)<\/USER_REQUEST>/
-const TRAILING_METADATA = /(?:(?:^|\n)[ \t]*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/\1>\s*)+$/
+const TRAILING_METADATA = /(?:(?:^|\n)[ \t]*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>(?:(?!<\/\1>)[\s\S])*<\/\1>\s*)+$/
 // The tokens of protobuf text format: a field name, a string, a brace, or a scalar.
 const PB_TOKEN = /(\w+)\s*:|"((?:\\.|[^"\\])*)"|([{}])|([^\s{}":]+)/g
 const PB_ESCAPE = /((?:\\[0-7]{3})+)|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})|\\(.)/g

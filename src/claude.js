@@ -1,7 +1,7 @@
 import { readDesktop } from './desktop.js'
 import { readdir } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-import { jsonRows, reportSkipped, requireSource } from './source.js'
+import { jsonRows, reportSkipped, requireSource, UnreadableSession } from './source.js'
 
 function contentText(content) {
   if (typeof content === 'string') return content
@@ -13,7 +13,7 @@ function contentText(content) {
   }).join('\n')
 }
 
-/** @throws {UnreadableSession} when the log is malformed */
+/** @throws {UnreadableSession} when the log is malformed or a message has no valid timestamp */
 export async function readClaude(path) {
   const id = basename(path, '.jsonl')
   const messages = []
@@ -37,7 +37,7 @@ export async function readClaude(path) {
     const text = contentText(row.message?.content)
     if (!text.trim() || /^<(local-command-|command-name>|system-reminder>)/.test(text)) continue
     const time = Date.parse(row.timestamp)
-    if (!Number.isFinite(time)) throw Error('Invalid timestamp at ' + at)
+    if (!Number.isFinite(time)) throw new UnreadableSession(at + ' has no valid timestamp')
     cwd = row.cwd || cwd
     branch = row.gitBranch || branch
     messages.push({ time, role: row.type, text })
@@ -54,7 +54,7 @@ export async function readClaude(path) {
 export async function claude(home, run, desktop) {
   const root = requireSource(join(home, 'projects'))
   const sessions = new Map()
-  let empty = 0
+  let empty = 0, skipped = 0
   for (const dir of await readdir(root, { withFileTypes: true })) {
     if (!dir.isDirectory()) continue
     const directory = join(root, dir.name)
@@ -62,7 +62,7 @@ export async function claude(home, run, desktop) {
       if (!f.isFile() || !/^[a-f0-9-]{36}\.jsonl$/i.test(f.name)) continue
       let session
       try { session = await readClaude(join(directory, f.name)) }
-      catch (error) { reportSkipped(basename(f.name, '.jsonl'), error); continue }
+      catch (error) { reportSkipped(basename(f.name, '.jsonl'), error); skipped++; continue }
       if (!session) { empty++; continue }
       const previous = sessions.get(session.id)
       const latest = previous && previous.updated >= session.updated ? previous : session
@@ -71,6 +71,7 @@ export async function claude(home, run, desktop) {
     }
   }
   if (empty) console.error('Claude files with no conversation text:', empty)
+  if (skipped) console.error('Claude files skipped as unreadable:', skipped)
   if (desktop) {
     const records = await readDesktop(desktop)
     let matched = 0

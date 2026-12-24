@@ -751,6 +751,28 @@ test('Antigravity prefers files in the source directory and falls back to the si
   assert.deepEqual((await partialById.get('sibling-cli').messages()).map(m => m.text), ['from sibling cli'])
 })
 
+test('Antigravity keeps text after a metadata tag that is part of the prompt', async t => {
+  const { home } = fixture(t)
+  const prompt = 'Explain\n<ADDITIONAL_METADATA>example</ADDITIONAL_METADATA>\nand its fields'
+  writeAntigravityTranscript(home, 'quoted', [
+    { type: 'USER_INPUT', content: prompt + '\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>' }
+  ])
+  const { messages } = await readAntigravityTranscript(join(home, 'brain/quoted/.system_generated/logs/transcript_full.jsonl'))
+  assert.deepEqual(messages.map(m => m.text), [prompt])
+})
+
+test('Antigravity reads a timestamp without an offset as UTC', async t => {
+  const { home } = fixture(t)
+  const zone = process.env.TZ
+  t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone })
+  process.env.TZ = 'Asia/Tokyo'
+  writeAntigravityTranscript(home, 'utc', [
+    { type: 'USER_INPUT', created_at: '2026-12-20T10:00:00', content: 'no offset' }
+  ])
+  const { firstTime } = await readAntigravityTranscript(join(home, 'brain/utc/.system_generated/logs/transcript_full.jsonl'))
+  assert.equal(firstTime, Date.parse('2026-12-20T10:00:00Z'))
+})
+
 test('Antigravity applies the UTC offset of a timestamp', async t => {
   const { home } = fixture(t)
   writeAntigravityTranscript(home, 'offsets', [
@@ -897,19 +919,23 @@ test('Codex names a missing history database', async t => {
   await assert.rejects(codex(home, rows => rows), /Missing .*thread_history_1\.sqlite\. .*--source-home/)
 })
 
-test('Claude reports a malformed log as skipped and not as empty', async t => {
+test('Claude reports an unreadable log as skipped and not as empty', async t => {
   const { home } = fixture(t)
   const folder = join(home, 'projects/example')
   mkdirSync(folder, { recursive: true })
   const malformed = '12345678-1234-1234-1234-123456789012'
   writeFileSync(join(folder, malformed + '.jsonl'), '{not-json')
+  const undated = '32345678-1234-1234-1234-123456789012'
+  writeFileSync(join(folder, undated + '.jsonl'), '{"type":"user","message":{"content":"question"}}')
   writeFileSync(join(folder, '22345678-1234-1234-1234-123456789012.jsonl'), '{"type":"summary"}')
   const stderr = []
   t.mock.method(console, 'error', (...args) => stderr.push(args.join(' ')))
   assert.deepEqual(await claude(home, rows => Array.from(rows)), [])
   assert.deepEqual(stderr.sort(), [
+    'Claude files skipped as unreadable: 2',
     'Claude files with no conversation text: 1',
-    `Skipping session ${malformed}: ${join(folder, malformed + '.jsonl')}:1 is not a JSON object`
+    `Skipping session ${malformed}: ${join(folder, malformed + '.jsonl')}:1 is not a JSON object`,
+    `Skipping session ${undated}: ${join(folder, undated + '.jsonl')}:1 has no valid timestamp`
   ])
 })
 
