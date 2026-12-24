@@ -582,7 +582,7 @@ test('Antigravity falls back to untruncated transcript.jsonl, skips truncated or
   assert.equal(compactRow.title, 'Compact')
   assert.deepEqual(JSON.parse(compactRow.model_selection_json), { instanceId: 'antigravity', model: 'gemini-4-neon-high' })
   const userOnlyRow = get.get('unmapped')
-  assert.deepEqual(JSON.parse(userOnlyRow.model_selection_json), { instanceId: 'antigravity', model: 'gemini-3.8-flash-high' })
+  assert.deepEqual(JSON.parse(userOnlyRow.model_selection_json), { instanceId: 'antigravity', model: 'antigravity-default' })
 })
 
 test('Antigravity handles missing timestamps, deferred archive cutoff, and settleMonths', async t => {
@@ -897,5 +897,22 @@ test('Claude reports a malformed log as skipped and not as empty', async t => {
   assert.deepEqual(stderr.sort(), [
     'Claude files with no conversation text: 1',
     `Skipping session ${malformed}: ${join(folder, malformed + '.jsonl')}:1 is not a JSON object`
+  ])
+})
+
+test('a session without a recorded model gets the T3 Code default for its provider', async t => {
+  const { home, session, db } = fixture(t)
+  await migrate([
+    { ...session, id: 'antigravity', provider: 'antigravity' },
+    { ...session, id: 'claude', provider: 'claudeAgent' },
+    { ...session, id: 'claude-named', provider: 'claudeAgent', model: 'claude-haiku-5-5' },
+    { ...session, id: 'codex', provider: 'codex' }
+  ], { home, apply: true })
+  const rows = db.prepare('SELECT thread_id, model_selection_json AS model FROM projection_threads ORDER BY thread_id').all()
+  assert.deepEqual(rows.map(row => [row.thread_id, JSON.parse(row.model)]), [
+    ['antigravity', { instanceId: 'antigravity', model: 'antigravity-default' }],
+    ['claude', { instanceId: 'claudeAgent', model: 'claude-opus-5-5' }],
+    ['claude-named', { instanceId: 'claudeAgent', model: 'claude-haiku-5-5' }],
+    ['codex', null]
   ])
 })

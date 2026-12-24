@@ -4,7 +4,6 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { jsonRows, requireSource, UnreadableSession } from './source.js'
 
-const DEFAULT_MODEL = 'gemini-3.8-flash-high'
 const USER_REQUEST = /^\s*<USER_REQUEST>\r?\n?([\s\S]*)<\/USER_REQUEST>/
 const TRAILING_METADATA = /(?:(?:^|\n)[ \t]*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/\1>\s*)+$/
 // The tokens of protobuf text format: a field name, a string, a brace, or a scalar.
@@ -165,7 +164,6 @@ export async function antigravity(home, run) {
         cwd,
         mapKey: cwd ? undefined : (row.project_id || undefined),
         cli: row.source === 'CORTEX_TRAJECTORY_SOURCE_CLI',
-        model: DEFAULT_MODEL,
         title: nonEmpty(ann.title) || nonEmpty(row.title),
         created: updated,
         updated,
@@ -175,7 +173,7 @@ export async function antigravity(home, run) {
           const path = transcriptPath(dirs, id)
           if (!path) throw new UnreadableSession('no transcript file')
           const parsed = await readAntigravityTranscript(path)
-          this.model = parsed.model || DEFAULT_MODEL
+          this.model = parsed.model
           if (parsed.lastTime != null) this.updated = Math.max(this.updated ?? 0, parsed.lastTime)
           else if (this.updated == null) this.updated = Math.floor(statSync(path).mtimeMs)
           this.created = parsed.firstTime ?? this.updated

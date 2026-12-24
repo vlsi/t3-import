@@ -44,7 +44,7 @@ export async function readClaude(path) {
   if (!messages.length) return null
   return {
     cli: entrypoints.size === 1 && entrypoints.has('cli'),
-    provider: 'claudeAgent', id, cwd, branch, model: model || 'claude-sonnet-4-6',
+    provider: 'claudeAgent', id, cwd, branch, model,
     title: custom || generated, created: messages[0].time, updated: messages.at(-1).time,
     messages: () => messages
   }

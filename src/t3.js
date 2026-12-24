@@ -8,6 +8,9 @@ import { reportSkipped } from './source.js'
 
 const MIN_SCHEMA = 133
 const MAX_SCHEMA = 176
+// T3 Code's own defaults, for sessions whose source names no model. T3 Code gives a thread without
+// a selection its Codex default, so Codex needs no entry.
+const DEFAULT_MODELS = { antigravity: 'antigravity-default', claudeAgent: 'claude-opus-5-5' }
 const iso = time => new Date(time).toISOString()
 
 function createProject(db, root, now) {
@@ -30,7 +33,8 @@ function createProject(db, root, now) {
 
 function writeThread(db, project, s, messages) {
   const title = (s.title || messages[0].text).trim().replace(/\s+/g, ' ').slice(0, 150)
-  const selection = s.model ? JSON.stringify({ instanceId: s.provider, model: s.model }) : null
+  const model = s.model || DEFAULT_MODELS[s.provider]
+  const selection = model ? JSON.stringify({ instanceId: s.provider, model }) : null
   let previous = 0
   let lastUserTime = null
   const rows = messages.map((m, i) => {
