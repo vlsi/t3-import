@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { jsonRows, requireSource, UnreadableSession } from './source.js'
 
@@ -115,9 +115,10 @@ function transcriptPath(dirs, id) {
     .find(existsSync)
 }
 
-function profileDirs(home, appDataDir, ownAppDirs) {
+/** Returns the directories to search for a conversation: the source profile, then the sibling that owns it. */
+function profileDirs(home, appDataDir, id) {
   // The name check keeps the lookup beside the source profile.
-  if (ownAppDirs.has(appDataDir) || !/^\w[\w.-]*$/.test(appDataDir)) return [home]
+  if (transcriptPath([home], id) || !/^\w[\w.-]*$/.test(appDataDir)) return [home]
   return [home, join(dirname(resolve(home)), appDataDir)]
 }
 
@@ -150,21 +151,10 @@ export async function antigravity(home, run) {
       FROM conversation_summaries
       WHERE coalesce(parent_conversation_id, '') = '' AND coalesce(nesting_depth, 0) = 0 ${topLevel}
       ORDER BY last_modified_time, conversation_id`).all()
-    // Treat app_data_dir values owned by this home (including non-CLI "antigravity" rows in a backup copy)
-    // as local so a copied profile never falls through to a live sibling directory.
-    const ownAppDirs = new Set([basename(resolve(home))])
-    for (const row of rows) {
-      if (!row.app_data_dir) continue
-      if (existsSync(join(home, 'brain', row.conversation_id))
-        || existsSync(join(home, 'annotations', row.conversation_id + '.pbtxt'))
-        || (row.app_data_dir === 'antigravity' && row.source !== 'CORTEX_TRAJECTORY_SOURCE_CLI')) {
-        ownAppDirs.add(row.app_data_dir)
-      }
-    }
     const sessions = []
     for (const row of rows) {
       const id = row.conversation_id
-      const dirs = profileDirs(home, row.app_data_dir, ownAppDirs)
+      const dirs = profileDirs(home, row.app_data_dir, id)
       const ann = findAnnotation(dirs, id)
       const updated = parseTime(row.last_modified_time)
       const isArchived = ann.archived ?? archivedIds.has(id)

@@ -677,7 +677,7 @@ test('CLI dispatches antigravity with ANTIGRAVITY_HOME and rejects unknown sourc
   )
 })
 
-test('Antigravity resolves transcripts and annotations from sibling app_data_dir profiles without leaking from live main into a backup copy', async t => {
+test('Antigravity prefers files in the source directory and falls back to the sibling app_data_dir profile', async t => {
   const { home } = fixture(t)
   const mainHome = join(home, 'antigravity')
   const backupHome = join(home, 'antigravity.bak')
@@ -734,7 +734,7 @@ test('Antigravity resolves transcripts and annotations from sibling app_data_dir
   const partialRows = await antigravity(partialHome, sessions => Array.from(sessions))
   const partialById = new Map(partialRows.map(r => [r.id, r]))
   assert.equal(partialById.get('main-conv').title, 'Partial Title')
-  await assert.rejects(partialById.get('main-conv').messages(), /no transcript file/)
+  assert.deepEqual((await partialById.get('main-conv').messages()).map(m => m.text), ['from live main'])
   assert.deepEqual((await partialById.get('sibling-cli').messages()).map(m => m.text), ['from sibling cli'])
 })
 
@@ -835,6 +835,22 @@ test('Antigravity rejects traversal app_data_dir and handles legacy DB without a
   assert.equal(legacyRows[0].title, 'Legacy')
   assert.deepEqual((await legacyRows[0].messages()).map(m => m.text), ['legacy ok'])
   assert.match(stderr[0], /^Skipping Antigravity FTS archive index:/)
+})
+
+test('a local copy of one Antigravity CLI conversation does not hide the others', async t => {
+  const { home } = fixture(t)
+  const mainHome = join(home, 'antigravity')
+  mkdirSync(join(mainHome, 'brain/local'), { recursive: true })
+  createAntigravityDb(mainHome, [
+    { id: 'local', appDataDir: 'antigravity-cli' },
+    { id: 'remote', appDataDir: 'antigravity-cli' }
+  ])
+  for (const id of ['local', 'remote']) {
+    writeAntigravityTranscript(join(home, 'antigravity-cli'), id, [{ type: 'USER_INPUT', content: id }])
+  }
+  const rows = await antigravity(mainHome, sessions => sessions)
+  const texts = await Promise.all(rows.map(async row => (await row.messages()).map(m => m.text)))
+  assert.deepEqual(texts, [['local'], ['remote']])
 })
 
 test('Antigravity excludes conversations marked non_top_level', async t => {
