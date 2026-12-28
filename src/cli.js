@@ -14,6 +14,7 @@ async function main() {
     allowPositionals: true,
     options: {
       help: { type: 'boolean', short: 'h' }, apply: { type: 'boolean' },
+      'enable-tasks': { type: 'boolean' },
       't3-home': string, 'source-home': string, project: string, repos: string, exec: string,
       'cli-settle-hours': string, 'cli-archive-months': string,
       'settle-months': string, 'claude-desktop': string,
@@ -34,8 +35,9 @@ Archived threads import as Settled and remain searchable.
   --archive-days N    Include active and recently archived threads (default all)
   --unarchive-days N  Instead import recent archives as active and older ones as archived
   --exec MODE         keep, archive or skip Codex exec threads (default skip)
+  --enable-tasks      Enable new scheduled tasks that are enabled in Antigravity (disable them there)
   --repos PATH        Look for missing checkouts under PATH/{owner/}repo
-  --map FROM=PATH     Map a source cwd, Git URL, or project ID to a project (repeatable)
+  --map FROM=PATH     Map a source cwd, Git URL, project ID, sidecar ID, or "automations" (repeatable)
   --list              Show counts by project
   --source-home PATH  Override source data directory
   --t3-home PATH      Override T3 data directory`)
@@ -74,7 +76,8 @@ Archived threads import as Settled and remain searchable.
   }
   const options = {
     repos: args.repos && resolve(args.repos),
-    apply: args.apply, maps, exec, project: args.project && canonical(resolve(args.project)),
+    apply: args.apply, enableTasks: Boolean(args['enable-tasks']),
+    maps, exec, project: args.project && canonical(resolve(args.project)),
     home: resolve(args['t3-home'] || process.env.T3CODE_HOME || join(homedir(), '.t3')),
     cliSettleHours: threshold('cli-settle-hours'), cliArchiveMonths: threshold('cli-archive-months'),
     settleMonths, cutoff: since('archive-days'), activateSince: since('unarchive-days')
@@ -86,8 +89,11 @@ Archived threads import as Settled and remain searchable.
   }
   const [read, defaultHome] = sources[positionals[0]]
   const home = args['source-home'] || defaultHome
-  const { totals, counts } = await read(home, rows => migrate(rows, options), args['claude-desktop'])
-  if (args.list) for (const [root, count] of counts) console.log(count, root)
+  const { totals, counts, taskCounts } = await read(home, (rows, tasks) => migrate(rows, options, tasks), args['claude-desktop'])
+  if (args.list) {
+    for (const [root, count] of counts) console.log(count, root)
+    for (const [root, count] of taskCounts) console.log(count, root, '(scheduled tasks)')
+  }
   console.log(args.apply ? 'Applied' : 'Preview', options.home, totals)
 }
 

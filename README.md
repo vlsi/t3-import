@@ -1,10 +1,11 @@
 # T3 history import
 
-Bring local Codex, Claude Code, and Antigravity conversations into T3 Code. Sessions from linked Git worktrees share
-one project in the sidebar. The importer runs locally with Node.js 24 or later and Git. It has no npm dependencies.
+Bring local Codex, Claude Code, and Antigravity conversations into T3 Code, along with Antigravity scheduled
+automations. Sessions from linked Git worktrees share one project in the sidebar. The importer runs locally with
+Node.js 24 or later and Git. It has no npm dependencies.
 
-Tested on macOS with Node.js 26 and T3 Code 0.1.15, 0.1.16, 0.1.17 and 0.1.18-nightly.20261222.6614. The importer
-accepts SQLite migrations 133–176, which cover these versions, and refuses others, such as later nightly builds.
+Tested on macOS with Node.js 26 and T3 Code 0.1.15, 0.1.16, and 0.1.17. The importer accepts SQLite migrations
+133–190, which cover these releases and later builds up to migration 190, and refuses others.
 It writes to internal T3 tables, so try a copy of your profile first.
 
 ## Preview
@@ -17,9 +18,10 @@ node src/cli.js claude --list
 node src/cli.js antigravity --list
 ```
 
-The default mode reads the selected profile and reports how many threads and messages would be imported.
-Review the project paths, new project count, empty histories, skipped sessions and unresolved workspaces before
-applying. A skipped session is one whose history cannot be read in full; the output gives the reason for each.
+The default mode reads the selected profile and reports how many threads, messages, and scheduled tasks would be
+imported, and how many of the tasks would be enabled. Review the project paths, new project count, empty histories,
+skipped sessions, unresolved workspaces, and the messages about scheduled tasks before applying. A skipped session is
+one whose history cannot be read in full; the output gives the reason for each.
 The Claude reader scans all top-level session logs even when you select a single project.
 
 ## Import
@@ -71,12 +73,74 @@ It does not append messages or change the archive status of previously imported 
   sibling profile that the database names, such as `antigravity-cli`. If you have only the Antigravity CLI, pass
   `--source-home "$HOME/.gemini/antigravity-cli"`. Title overrides and archive state come from
   `annotations/<id>.pbtxt` (including `archival_status_timestamp`, with explicit
-  `archived: false` overriding stale search-index entries) and `conversations_fts`. Conversations without a workspace
-  URI report their `project_id` (such as `outside-of-project`) as an unresolved workspace unless mapped with `--map`.
+  `archived: false` overriding stale search-index entries) and `conversations_fts`. A conversation without a local
+  workspace URI goes to the folder of its Antigravity project in `../config/projects`. If the project has no folder, map
+  the conversation with `--map`: the message about the unresolved workspace names the key.
 - All three readers import text history. Images become placeholders, and so do other Antigravity attachments. Tool calls,
   reasoning, file changes and provider resume bindings are outside the import. Continuing a thread in T3 can start a new
   provider session. A session with no recorded model gets the default model that T3 Code 0.1.17 uses
   for its provider.
+
+### Scheduled automations (Antigravity)
+
+The importer copies Antigravity automations that run on a schedule and start a conversation into T3 Code's scheduled
+tasks. They are the `../config/sidecars/*/sidecar.json` files with `"builtin": "schedule"` and an
+`agentapi new-conversation` command. The importer reads `../config` only when the source directory is named
+`antigravity`, `antigravity-cli`, or `antigravity-ide`. For any other name, such as a renamed copy, it reports that it
+skips the automations and project folders.
+
+**Avoid double runs.** Imported tasks are disabled, and the originals in Antigravity stay as they are. Before you enable
+a task in T3 Code, disable its original. `--enable-tasks` imports a task enabled when `config.json` marks the original
+enabled, so with this flag both copies run until you disable one.
+
+**Review permissions.** Imported tasks use the **Auto** permission mode, in which Antigravity approves routine actions
+itself and T3 Code asks you about the others. If your Antigravity version offers no Auto mode, T3 Code asks before
+commands and file changes. T3 Code has no counterpart for an automation's `access_grants`. A task
+that has them is reported and imported disabled, even with `--enable-tasks`.
+
+**Later imports.** An imported task is skipped by its ID on the next run, so `--enable-tasks` affects only new tasks;
+enable the others in T3 Code. A task you deleted in T3 Code is imported again. To keep it from running, disable it
+instead.
+
+#### Schedules
+
+T3 Code stores either a local time with optional weekdays or an interval, so the importer converts a subset of cron
+expressions. It reports and skips the rest, such as monthly schedules and several times per day.
+
+| Expression | Imported as |
+| --- | --- |
+| `M H * * *`, `M H * * DOW`, `@daily`, `@midnight`, `@weekly` | a local time, with weekdays if the expression has them |
+| `* * * * *`, `*/N * * * *` (N below 60 that divides 60), `M * * * *`, `M */N * * *` (N below 24 that divides 24), `@hourly` | an interval |
+| `@every` of at least one minute in whole hours, minutes, and seconds, such as `@every 1h30m` | an interval |
+
+- An interval keeps the period and loses the clock times. T3 Code counts it from the import or from the moment you
+  enable the task, so `0 * * * *` runs every hour but not on the hour. The importer reports each such task.
+- A time with a `CRON_TZ=` or `TZ=` prefix is converted to local time with the offsets on the day of the import. If the
+  difference between the two time zones changes during the year, the task runs off by that change, usually an hour, for
+  part of the year. The importer reports each such task with both times.
+
+#### Conversations and models
+
+- An automation with `--reuse-conversation` keeps one thread across its runs. The first run in T3 Code opens a new
+  thread; it does not continue an imported conversation. Other automations open a new thread for each run.
+- An explicit `--model` is kept. Without one, or with a tier alias (`flash`, `flash_lite`, `pro`, `inherit`), the task
+  uses T3 Code's default Antigravity model.
+
+#### Folders
+
+A task runs in the first folder that applies:
+
+1. The `--map` target for its source folder, its sidecar ID, its project ID, or, if it has no local source folder,
+   `automations`.
+2. The first existing local folder in `agent_permissions.workspace_uris`. The importer reports the other folders
+   unless they lie inside the one the task runs in. If the list names no existing local folder, the task stays
+   unresolved.
+3. The folder of its Antigravity project in `../config/projects/<projectId>.json`.
+
+The folder must exist. A task whose folder is missing is reported as unresolved and not imported. A `--map` target is
+used as given and becomes the project folder. For a folder that Antigravity recorded in a Git repository, the task runs
+in the root of the checkout. If that checkout is a linked worktree, the task belongs to the project of the main checkout
+and runs in the worktree.
 
 ### CLI inactivity
 
@@ -102,7 +166,7 @@ Use repeatable mappings for ambiguous clones or renamed folders.
 ```sh
 node src/cli.js codex --map "https://github.com/example/repo.git=$HOME/src/repo" --list
 node src/cli.js claude --map "/old/location=$HOME/src/repo" --list
-node src/cli.js antigravity --map "outside-of-project=$HOME/src/repo" --list
+node src/cli.js antigravity --map "outside-of-project=$HOME/src/repo" --map "automations=$HOME/src/automations" --list
 ```
 
 ## Data and recovery
@@ -111,7 +175,7 @@ node src/cli.js antigravity --map "outside-of-project=$HOME/src/repo" --list
 | --- | --- | --- |
 | Codex | `CODEX_HOME` or `~/.codex` | `state_5.sqlite`, `thread_history_1.sqlite`, optional `session_index.jsonl` |
 | Claude Code | `CLAUDE_CONFIG_DIR` or `~/.claude` | `projects/*/*.jsonl` |
-| Antigravity | `ANTIGRAVITY_HOME` or `~/.gemini/antigravity` | `conversation_summaries.db`, `brain/*/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl`), optional `annotations/*.pbtxt` |
+| Antigravity | `ANTIGRAVITY_HOME` or `~/.gemini/antigravity` | `conversation_summaries.db`, `brain/*/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl`), optional `annotations/*.pbtxt` and `../config/{config.json,projects/*.json,sidecars/*/sidecar.json}` |
 | T3 Code | `T3CODE_HOME` or `~/.t3` | `userdata/statev2.sqlite` |
 
 Override the input with `--source-home DIR` and the destination with `--t3-home DIR`.

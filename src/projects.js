@@ -1,9 +1,15 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path'
 
 export function canonical(path) {
   return existsSync(path) ? realpathSync(path) : normalize(path)
+}
+
+/** Checks for an existing directory. A path that cannot be examined, such as a symlink loop, is not one. */
+export function isDirectory(path) {
+  try { return statSync(path).isDirectory() }
+  catch { return false }
 }
 
 function git(path, ...args) {
@@ -53,7 +59,9 @@ export function locateProjects(sessions, projects, overrides = new Map(), repos)
       register(repo.root, s.remote)
     } else {
       const marker = sep + '.claude' + sep + 'worktrees' + sep
-      if (path.includes(marker)) {
+      // The rules for deleted worktrees do not move a scheduled task out of an existing folder.
+      if (s.schedule && isDirectory(path)) s.fallback = path
+      else if (path.includes(marker)) {
         const parent = canonical(path.split(marker)[0])
         s.root = checkout(parent)?.root ?? parent
         register(s.root, s.remote)
@@ -76,11 +84,11 @@ export function locateProjects(sessions, projects, overrides = new Map(), repos)
     }
   }
   for (const s of sessions) {
-    const override = normalizedOverrides.get(s.cwd)
-      ?? (s.cwd && isAbsolute(s.cwd) ? normalizedOverrides.get(resolve(s.cwd)) : undefined)
-      ?? normalizedOverrides.get(s.remote)
-      ?? normalizedOverrides.get(s.mapKey)
+    const keys = [s.cwd, s.cwd && isAbsolute(s.cwd) && resolve(s.cwd), s.remote, ...(s.mapKeys ?? [])]
+    const mapped = keys.find(key => normalizedOverrides.has(key))
+    const override = normalizedOverrides.get(mapped)
     if (override) {
+      s.mapped = mapped
       if (s.root !== override) delete s.worktree
       s.root = override
     }

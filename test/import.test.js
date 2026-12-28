@@ -3,13 +3,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { migrate } from '../src/t3.js'
+import { computeNextRunAt, migrate } from '../src/t3.js'
 import { locateProjects } from '../src/projects.js'
-import { antigravity, readAntigravityTranscript } from '../src/antigravity.js'
+import { antigravity, parseAntigravitySchedule, readAntigravityTranscript } from '../src/antigravity.js'
 import { claude, readClaude } from '../src/claude.js'
 import { codex } from '../src/codex.js'
 
@@ -31,6 +31,13 @@ function fixture(t) {
     CREATE TABLE orchestration_v2_projection_threads(thread_id);
     CREATE TABLE orchestration_events(event_id, aggregate_kind, stream_id, stream_version,
       event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version);
+    CREATE TABLE scheduled_tasks(task_id TEXT PRIMARY KEY, title TEXT NOT NULL, prompt TEXT NOT NULL,
+      enabled INTEGER NOT NULL, schedule_json TEXT NOT NULL, project_id TEXT NOT NULL, thread_id TEXT,
+      thread_mode TEXT NOT NULL DEFAULT 'new_thread', workspace_strategy_json TEXT NOT NULL,
+      model_selection_json TEXT NOT NULL, runtime_mode TEXT NOT NULL, interaction_mode TEXT NOT NULL,
+      created_by TEXT NOT NULL, creation_source TEXT NOT NULL, created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL, next_run_at TEXT, last_run_at TEXT, last_run_status TEXT NOT NULL,
+      last_run_error TEXT, run_count INTEGER NOT NULL);
   `)
   t.after(() => db.close())
   const session = {
@@ -108,18 +115,48 @@ test('a failed message rolls back the entire batch including project events', as
 test('refuses an unknown schema and a running server', async t => {
   const { home, db } = fixture(t)
   db.exec('DELETE FROM effect_sql_migrations')
-  await assert.rejects(migrate([], { home, apply: true }), /Expected T3 schema 133\.\.176, found null/)
+  await assert.rejects(migrate([], { home, apply: true }), /Expected T3 schema 133\.\.190, found null/)
   db.exec('INSERT INTO effect_sql_migrations VALUES (132)')
-  await assert.rejects(migrate([], { home, apply: true }), /Expected T3 schema 133\.\.176, found 132/)
-  db.exec('UPDATE effect_sql_migrations SET migration_id = 177')
-  await assert.rejects(migrate([], { home, apply: true }), /Expected T3 schema 133\.\.176, found 177/)
+  await assert.rejects(migrate([], { home, apply: true }), /Expected T3 schema 133\.\.190, found 132/)
+  db.exec('UPDATE effect_sql_migrations SET migration_id = 191')
+  await assert.rejects(migrate([], { home, apply: true }), /Expected T3 schema 133\.\.190, found 191/)
   db.exec('UPDATE effect_sql_migrations SET migration_id = 150')
   assert.equal((await migrate([], { home, apply: false })).totals.imported, 0)
-  db.exec('UPDATE effect_sql_migrations SET migration_id = 176')
+  db.exec('UPDATE effect_sql_migrations SET migration_id = 190')
   assert.equal((await migrate([], { home, apply: false })).totals.imported, 0)
   writeFileSync(join(home, 'userdata/server-runtime.json'), '{}')
   await assert.rejects(migrate([], { home, apply: true }), /Stop T3/)
 })
+
+// The columns that T3 Code migrations 057, 067, 126, 135, 144 and 178 add to the table of the fixture.
+const COLUMNS_133 = ['webhook_token TEXT', 'webhook_secret TEXT', 'last_run_webhook_delivery_id TEXT',
+  'pending_outcome_thread_id TEXT', 'pending_outcome_message_id TEXT']
+const COLUMNS_190 = [...COLUMNS_133, 'gate_script TEXT', "send_mode TEXT NOT NULL DEFAULT 'queue'",
+  'last_run_queued INTEGER NOT NULL DEFAULT 0', 'created_from_json TEXT']
+
+for (const [version, columns] of [[133, COLUMNS_133], [190, COLUMNS_190]]) {
+  test(`a scheduled task is written to the table of migration ${version}`, async t => {
+    const { home, db } = fixture(t)
+    for (const column of columns) db.exec('ALTER TABLE scheduled_tasks ADD COLUMN ' + column)
+    db.exec('UPDATE effect_sql_migrations SET migration_id = ' + version)
+    await migrate([], { home, apply: true }, [{
+      id: 'antigravity-schedule:job', sidecarId: 'job', provider: 'antigravity', title: ' Long\n' + 'x'.repeat(150),
+      prompt: 'Go', enabled: true, schedule: { type: 'interval', everyMs: 3600000 }, threadMode: 'new_thread',
+      cwd: home, created: 1000, updated: 2000
+    }])
+    const { project_id: project, schedule_json: schedule, workspace_strategy_json: strategy, model_selection_json: model, ...row }
+      = db.prepare('SELECT * FROM scheduled_tasks').get()
+    const added = Object.fromEntries(columns.map(column => [column.split(' ')[0], null]))
+    assert.deepEqual(row, {
+      ...added, ...(version === 190 ? { send_mode: 'queue', last_run_queued: 0 } : {}),
+      task_id: 'antigravity-schedule:job', title: 'Long ' + 'x'.repeat(145), prompt: 'Go', enabled: 0,
+      thread_id: null, thread_mode: 'new_thread', runtime_mode: 'auto', interaction_mode: 'default',
+      created_by: 'user', creation_source: 'web', created_at: '1970-01-01T00:00:01.000Z',
+      updated_at: '1970-01-01T00:00:02.000Z', next_run_at: null, last_run_at: null, last_run_status: 'never',
+      last_run_error: null, run_count: 0
+    })
+  })
+}
 
 test('locateProjects matches normalized absolute --map keys in both directions', t => {
   const { home } = fixture(t)
@@ -500,7 +537,7 @@ test('Antigravity reads archive state, archival timestamps, and title overrides 
   assert.equal(byId.get('active-side').archived, null)
   assert.equal(byId.get('active-side').title, 'Real Title')
   assert.equal(byId.get('active-side').cwd, undefined)
-  assert.equal(byId.get('active-side').mapKey, 'outside-of-project')
+  assert.deepEqual(byId.get('active-side').mapKeys, ['outside-of-project'])
   assert.equal(byId.get('unicode-escapes').title, 'Привет 🚀 🚀 🚀')
 })
 
@@ -946,12 +983,12 @@ test('an unresolved workspace names the session and the --map that resolves it',
   const gone = '/gone/.codex/worktrees/1/repo'
   await migrate([
     { ...session, id: 'by-path', cwd: gone },
-    { ...session, id: 'by-project', cwd: undefined, mapKey: 'outside-of-project' },
+    { ...session, id: 'by-project', cwd: undefined, mapKeys: ['outside-of-project'] },
     { ...session, id: 'by-nothing', cwd: undefined }
   ], { home })
   assert.deepEqual(stderr, [
     `Unresolved workspace: ${gone} (session by-path). To import it, add --map "${gone}=PATH"`,
-    'Unresolved workspace: project outside-of-project (session by-project). To import it, add --map "outside-of-project=PATH"',
+    'Unresolved workspace: outside-of-project (session by-project). To import it, add --map "outside-of-project=PATH"',
     'Unresolved workspace: none recorded (session by-nothing)'
   ])
 })
@@ -971,4 +1008,887 @@ test('a session without a recorded model gets the T3 Code default for its provid
     ['claude-named', { instanceId: 'claudeAgent', model: 'claude-haiku-5-5' }],
     ['codex', null]
   ])
+})
+
+const WINTER = Date.parse('2026-12-28T10:00:00Z')
+const SUMMER = Date.parse('2026-07-15T12:00:00Z')
+const fixedTime = (timeOfDay, weekdays) => ({ type: 'fixed_time', timeOfDay, ...(weekdays ? { weekdays } : {}) })
+const interval = everyMs => ({ type: 'interval', everyMs })
+
+for (const [spec, schedule, { now = WINTER, timeZone = 'UTC' } = {}] of [
+  ['CRON_TZ=Europe/Moscow 0 10 * * *', fixedTime('10:00'), { timeZone: 'Europe/Moscow' }],
+  ['CRON_TZ=Europe/Moscow 0 13 * * 1-5', fixedTime('13:00', [1, 2, 3, 4, 5]), { timeZone: 'Europe/Moscow' }],
+  ['CRON_TZ=UTC 0 9 * * *', fixedTime('12:00'), { timeZone: 'Europe/Moscow' }],
+  ['CRON_TZ=America/New_York 0 9 * * *', fixedTime('09:00'), { timeZone: 'America/Toronto' }],
+  ['CRON_TZ=Asia/Tokyo 0 2 * * 1', fixedTime('17:00', [0])],
+  ['CRON_TZ=Asia/Tokyo @daily', fixedTime('15:00')],
+  ['CRON_TZ=Asia/Tokyo @weekly', fixedTime('15:00', [6])],
+  ['TZ=UTC 30 9 * * MON,WED,FRI', fixedTime('09:30', [1, 3, 5])],
+  ['0 8 * * 5-1', fixedTime('08:00', [0, 1, 5, 6])],
+  ['0 8 * * 5-7', fixedTime('08:00', [0, 5, 6])],
+  ['0 8 * * 7-2', fixedTime('08:00', [0, 1, 2])],
+  ['0 8 * * 0-7', fixedTime('08:00')],
+  ['0 8 * * 7', fixedTime('08:00', [0])],
+  ['0 8 * * 7-7', fixedTime('08:00', [0])],
+  ['0 8 * * 7-7/2', fixedTime('08:00', [0])],
+  ['0 8 * * 7-0', fixedTime('08:00', [0])],
+  ['0 8 * * 0-0', fixedTime('08:00', [0])],
+  ['0 8 * * */2', fixedTime('08:00', [0, 2, 4, 6])],
+  ['0 8 * * 1/2', fixedTime('08:00', [1, 3, 5])],
+  ['15 6 * * 1-5/2', fixedTime('06:15', [1, 3, 5])],
+  ['@daily', fixedTime('00:00')],
+  ['@midnight', fixedTime('00:00')],
+  ['@weekly', fixedTime('00:00', [0])],
+  ['@every 60s', interval(60000)],
+  ['@every 1h30m', interval(5400000)],
+  ['CRON_TZ=America/New_York @every 90m', interval(5400000)],
+  ['* * * * *', interval(60000)],
+  ['*/1 * * * *', interval(60000)]
+]) {
+  test(`cron "${spec}" converts for a host in ${timeZone} without a note`, () => {
+    assert.deepEqual(parseAntigravitySchedule(spec, { now, timeZone }), { schedule })
+  })
+}
+
+for (const [spec, everyMs, period] of [
+  ['@hourly', 3600000, '1-hour'],
+  ['*/15 * * * *', 900000, '15-minute'],
+  ['0 * * * *', 3600000, '1-hour'],
+  ['0 */1 * * *', 3600000, '1-hour'],
+  ['30 */4 * * *', 14400000, '4-hour'],
+  ['CRON_TZ=Asia/Kolkata 45 * * * *', 3600000, '1-hour']
+]) {
+  test(`cron "${spec}" converts to an interval with a note about the lost clock times`, () => {
+    assert.deepEqual(parseAntigravitySchedule(spec, { now: WINTER, timeZone: 'UTC' }), {
+      schedule: interval(everyMs),
+      note: `T3 Code keeps only the ${period} period of "${spec.replace(/^CRON_TZ=\S+ /, '')}" and counts it from the `
+        + 'import or from the moment you enable the task, not from the clock'
+    })
+  })
+}
+
+for (const [spec, schedule, start, shift, { now = WINTER, timeZone = 'UTC' } = {}] of [
+  ['CRON_TZ=America/New_York 0 9 * * *', fixedTime('14:00'), '09:00 America/New_York', 60],
+  ['CRON_TZ=America/New_York 0 9 * * *', fixedTime('13:00'), '09:00 America/New_York', 60, { now: SUMMER }],
+  // 22:00 on Monday in Los Angeles is 06:00 on Tuesday in UTC.
+  ['CRON_TZ=America/Los_Angeles 0 22 * * 1-5', fixedTime('06:00', [2, 3, 4, 5, 6]), '22:00 America/Los_Angeles', 60],
+  // The two zones change their clocks on different dates, a week apart in autumn.
+  ['CRON_TZ=America/New_York 5 9 * * *', fixedTime('15:05'), '09:05 America/New_York', 60, { timeZone: 'Europe/Berlin' }],
+  ['CRON_TZ=UTC 0 9 * * *', fixedTime('20:00'), '09:00 UTC', 30, { timeZone: 'Australia/Lord_Howe' }],
+  ['CRON_TZ=America/New_York @daily', fixedTime('05:00'), '00:00 America/New_York', 60],
+  ['CRON_TZ=America/New_York @weekly', fixedTime('05:00', [0]), '00:00 America/New_York', 60]
+]) {
+  test(`cron "${spec}" from ${new Date(now).toISOString()} for a host in ${timeZone} has a note about the shift`, () => {
+    assert.deepEqual(parseAntigravitySchedule(spec, { now, timeZone }), {
+      schedule,
+      note: `${start} is stored as ${schedule.timeOfDay} local time (${timeZone}). The difference between the two time `
+        + `zones changes during the year, so the task runs up to ${shift} minutes off for part of it`
+    })
+  })
+}
+
+for (const spec of [
+  '',
+  'CRON_TZ=Not/A_Zone 0 9 * * *',
+  '@monthly',
+  '@yearly',
+  '@every1h',
+  '@every 59s',
+  '@every 2400000000h',
+  '0 9 1 * *',
+  '0 9 * 1 *',
+  '0 9,17 * * *',
+  '*/7 * * * *',
+  '*/60 * * * *',
+  '0 */5 * * *',
+  '0 */24 * * *',
+  '0 24 * * *',
+  '60 9 * * *',
+  '0 9 * * 8',
+  '0 9 * * 1-5/0',
+  '0 9 * * constructor',
+  '0 9 * * __proto__',
+  '0 9 * * * *'
+]) {
+  test(`cron "${spec}" is unsupported`, () => {
+    assert.equal(parseAntigravitySchedule(spec, { now: WINTER, timeZone: 'UTC' }), null)
+  })
+}
+
+function nextRunIn(TZ, schedule, now) {
+  const script = `
+    import { computeNextRunAt } from ${JSON.stringify(pathToFileURL(resolve(import.meta.dirname, '../src/t3.js')).href)}
+    process.stdout.write(String(computeNextRunAt(...JSON.parse(process.argv[1]))))`
+  return execFileSync(process.execPath, ['--input-type=module', '-e', script, JSON.stringify([schedule, Date.parse(now)])],
+    { encoding: 'utf8', env: { ...process.env, TZ } })
+}
+
+// 2026-12-28 is a Monday.
+for (const [name, TZ, schedule, now, expected] of [
+  ['an interval counts from now', 'UTC', interval(60000), '2026-12-28T10:00:00Z', '2026-12-28T10:01:00.000Z'],
+  ['an interval under a minute is invalid', 'UTC', interval(59999), '2026-12-28T10:00:00Z', 'null'],
+  ['hour 24 is invalid', 'UTC', fixedTime('24:00'), '2026-12-28T10:00:00Z', 'null'],
+  ['minute 60 is invalid', 'UTC', fixedTime('10:60'), '2026-12-28T10:00:00Z', 'null'],
+  ['a later time runs today', 'UTC', fixedTime('13:00'), '2026-12-28T10:00:00Z', '2026-12-28T13:00:00.000Z'],
+  ['the present time runs tomorrow', 'UTC', fixedTime('10:00'), '2026-12-28T10:00:00Z', '2026-12-29T10:00:00.000Z'],
+  ['a weekday schedule skips the weekend', 'UTC', fixedTime('13:00', [1, 2, 3, 4, 5]), '2027-01-01T14:00:00Z', '2027-01-04T13:00:00.000Z'],
+  ['the time of day is local', 'Europe/Moscow', fixedTime('13:00'), '2026-12-28T09:30:00Z', '2026-12-28T10:00:00.000Z'],
+  ['a time skipped in spring moves forward', 'America/New_York', fixedTime('02:30'), '2026-03-08T06:00:00Z', '2026-03-08T07:30:00.000Z'],
+  ['a midnight skipped in spring keeps its weekday', 'America/Havana', fixedTime('00:30', [0]), '2026-03-08T04:00:00Z', '2026-03-08T05:30:00.000Z'],
+  ['a time repeated in autumn runs at the first one', 'Europe/Berlin', fixedTime('02:30'), '2026-10-25T00:15:00Z', '2026-10-25T00:30:00.000Z'],
+  ['a time repeated in autumn runs at the first one', 'America/New_York', fixedTime('01:30'), '2026-11-01T05:15:00Z', '2026-11-01T05:30:00.000Z']
+]) {
+  test(`computeNextRunAt in ${TZ}: ${name}`, () => assert.equal(nextRunIn(TZ, schedule, now), expected))
+}
+
+/** Writes an Antigravity profile with its sibling config directory and returns the path of the profile. */
+function automationSource(home, { config = {}, projects = {}, sidecars = {}, conversations = [], profile = 'antigravity' }) {
+  const source = join(home, 'gemini', profile)
+  const configDir = join(home, 'gemini', 'config')
+  mkdirSync(source, { recursive: true })
+  mkdirSync(join(configDir, 'projects'), { recursive: true })
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ sidecars: config }))
+  for (const [id, project] of Object.entries(projects)) {
+    writeFileSync(join(configDir, 'projects', id + '.json'), JSON.stringify({ id, ...project }))
+  }
+  for (const [id, sidecar] of Object.entries(sidecars)) {
+    mkdirSync(join(configDir, 'sidecars', id), { recursive: true })
+    writeFileSync(join(configDir, 'sidecars', id, 'sidecar.json'), JSON.stringify(sidecar))
+  }
+  createAntigravityDb(source, conversations.map(c => ({ updated: '2026-12-28 07:00:00+00:00', ...c })))
+  for (const { id } of conversations) {
+    writeAntigravityTranscript(source, id, [{ type: 'USER_INPUT', created_at: '2026-12-28T07:00:00Z', content: 'Run' }])
+  }
+  return source
+}
+
+const scheduleArgs = (spec = '0 9 * * *') => [spec, 'agentapi', 'new-conversation', '--', 'Go']
+const scheduleSidecar = (fields = {}) => ({ builtin: 'schedule', args: scheduleArgs(), ...fields })
+
+function runCli(args, env = {}) {
+  return execFileSync(process.execPath, [resolve(import.meta.dirname, '../src/cli.js'), ...args],
+    { encoding: 'utf8', stdio: 'pipe', env: { ...process.env, ...env } })
+}
+
+test('the CLI converts a schedule to the time zone of the host', t => {
+  const { home, db } = fixture(t)
+  const source = automationSource(home, {
+    config: { job: { enabled: true } },
+    sidecars: { job: scheduleSidecar({ args: scheduleArgs('CRON_TZ=Asia/Tokyo 0 9 * * *') }) }
+  })
+  runCli(['antigravity', '--apply', '--enable-tasks', '--source-home', source, '--t3-home', home, '--map', `job=${home}`],
+    { TZ: 'Asia/Kolkata' })
+  const task = db.prepare('SELECT schedule_json, next_run_at FROM scheduled_tasks').get()
+  assert.deepEqual(JSON.parse(task.schedule_json), fixedTime('05:30'))
+  assert.match(task.next_run_at, /T00:00:00\.000Z$/, 'next_run_at at 05:30 in Asia/Kolkata')
+})
+
+test('Antigravity imports scheduled automations with mapping, disabled default, --enable-tasks, and idempotent replay', async t => {
+  const { home, db } = fixture(t)
+  const root = join(home, 'gemini')
+  const sourceHome = join(root, 'antigravity')
+  const configDir = join(root, 'config')
+  const wsProj = join(home, 'ws-proj')
+  const permProj = join(home, 'perm-proj')
+  const autoProj = join(home, 'auto-proj')
+  const specificProj = join(home, 'specific-proj')
+  const idMappedProj = join(home, 'id-mapped-proj')
+  mkdirSync(sourceHome, { recursive: true })
+  mkdirSync(join(configDir, 'projects'), { recursive: true })
+  for (const dir of [wsProj, permProj, autoProj, specificProj, idMappedProj]) mkdirSync(dir)
+
+  const writeSidecar = (id, spec) => {
+    const dir = join(configDir, 'sidecars', id)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'sidecar.json'), JSON.stringify(spec))
+  }
+
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({
+    sidecars: {
+      'daily-apm': { enabled: true, projectId: 'proj-apm' },
+      'repo-check': { enabled: true, projectId: 'proj-repo' },
+      'perm-wins': { enabled: false, projectId: 'proj-perm' },
+      'paused-job': { enabled: false, projectId: 'proj-paused' },
+      'config-only-link': { enabled: false, projectId: 'proj-config-only' }
+    }
+  }))
+  writeFileSync(join(configDir, 'projects/proj-apm.json'), JSON.stringify({
+    id: 'proj-apm', name: 'daily-apm', projectResources: {}, sidecar: { sidecarId: 'daily-apm' }
+  }))
+  writeFileSync(join(configDir, 'projects/proj-repo.json'), JSON.stringify({
+    id: 'proj-repo', name: 'repo-check',
+    projectResources: { resources: [{ folderUri: pathToFileURL(wsProj).href }] },
+    sidecar: { sidecarId: 'repo-check' }
+  }))
+  writeFileSync(join(configDir, 'projects/proj-perm.json'), JSON.stringify({
+    id: 'proj-perm', name: 'perm-wins',
+    projectResources: { resources: [{ folderUri: pathToFileURL(wsProj).href }] },
+    sidecar: { sidecarId: 'perm-wins' }
+  }))
+  writeFileSync(join(configDir, 'projects/proj-paused.json'), JSON.stringify({
+    id: 'proj-paused', name: 'paused-job', projectResources: {}, sidecar: { sidecarId: 'paused-job' }
+  }))
+  writeFileSync(join(configDir, 'projects/proj-daemon.json'), JSON.stringify({
+    id: 'proj-daemon', name: 'daemon-ignored', projectResources: {}, sidecar: { sidecarId: 'daemon-ignored' }
+  }))
+
+  writeSidecar('daily-apm', {
+    builtin: 'schedule',
+    display_name: 'Daily APM Update',
+    args: ['0 10 * * 1-5', 'agentapi', 'new-conversation', '--model=flash', '--', 'Update global APM packages.']
+  })
+  writeSidecar('repo-check', {
+    builtin: 'schedule',
+    display_name: 'Repo PR Check',
+    args: ['0 */2 * * *', '--reuse-conversation', 'agentapi', 'new-conversation', '--model', 'gemini-4-neon', '--', 'Check open PRs.']
+  })
+  writeSidecar('perm-wins', {
+    builtin: 'schedule',
+    display_name: 'Perm Workspace Wins',
+    args: ['0 12 * * *', 'agentapi', 'new-conversation', '--model=pro', '--', 'Check workspace.'],
+    agent_permissions: { workspace_uris: [pathToFileURL(permProj).href] }
+  })
+  writeSidecar('paused-job', {
+    builtin: 'schedule',
+    args: ['@hourly', 'agentapi', 'new-conversation', '--', 'Run hourly check.']
+  })
+  writeSidecar('config-only-link', {
+    builtin: 'schedule',
+    args: ['@daily', 'agentapi', 'new-conversation', '--model', 'flash_lite', '--', 'Run config-only linked task.']
+  })
+  writeSidecar('daemon-ignored', { builtin: 'daemon', args: ['node', 'server.js'] })
+  writeSidecar('custom-gate', { builtin: 'schedule', args: ['0 9 * * *', '/usr/local/bin/gate.sh'] })
+  writeSidecar('bad-flags', {
+    builtin: 'schedule',
+    args: ['0 9 * * *', 'agentapi', 'new-conversation', '--model', '--', 'Dangling model flag.']
+  })
+  writeSidecar('monthly-unsupported', {
+    builtin: 'schedule',
+    args: ['0 9 1 * *', 'agentapi', 'new-conversation', '--', 'Monthly report.']
+  })
+
+  createAntigravityDb(sourceHome, [
+    { id: 'apm-run-1', title: 'APM Run', updated: '2026-12-28 07:00:00+00:00', uris: '', projectId: 'proj-apm' },
+    { id: 'paused-run-1', title: 'Paused Run', updated: '2026-12-28 07:01:00+00:00', uris: '', projectId: 'proj-paused' },
+    { id: 'config-only-run-1', title: 'Config Link Run', updated: '2026-12-28 07:02:00+00:00', uris: '', projectId: 'proj-config-only' },
+    { id: 'repo-run-1', title: 'Repo Run', updated: '2026-12-28 07:03:00+00:00', uris: '', projectId: 'proj-repo' },
+    { id: 'daemon-run-1', title: 'Daemon Run', updated: '2026-12-28 07:04:00+00:00', uris: '', projectId: 'proj-daemon' }
+  ])
+  for (const id of ['apm-run-1', 'paused-run-1', 'config-only-run-1', 'repo-run-1', 'daemon-run-1']) {
+    writeAntigravityTranscript(sourceHome, id, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-28T07:00:00Z', content: 'Run ' + id },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-28T07:00:05Z', content: 'Done.' }
+    ])
+  }
+
+  const stderr = []
+  t.mock.method(console, 'error', (...args) => stderr.push(args.join(' ')))
+
+  // Without --map, workspace-less tasks and conversations stay unresolved while workspace tasks and repo-run-1 resolve.
+  const preview = await antigravity(sourceHome, (rows, tasks) => migrate(rows, { home, apply: false }, tasks))
+  assert.equal(preview.totals.tasks, 2)
+  assert.equal(preview.totals.unresolvedTasks, 3)
+  assert.equal(preview.totals.imported, 1)
+  assert.equal(preview.totals.unresolved, 4)
+  assert.deepEqual(stderr, [
+    'Skipping Antigravity scheduled task (--model has no model name): bad-flags',
+    'Skipping Antigravity scheduled task (unsupported command): custom-gate',
+    'Skipping Antigravity scheduled task (unsupported schedule): monthly-unsupported 0 9 1 * *',
+    'Unresolved workspace: daily-apm (session apm-run-1). To import it, add --map "daily-apm=PATH" or --map "automations=PATH"',
+    'Unresolved workspace: paused-job (session paused-run-1). To import it, add --map "paused-job=PATH" or --map "automations=PATH"',
+    'Unresolved workspace: config-only-link (session config-only-run-1). To import it, add --map "config-only-link=PATH" or --map "automations=PATH"',
+    'Unresolved workspace: daemon-ignored (session daemon-run-1). To import it, add --map "daemon-ignored=PATH"',
+    'Unresolved workspace of scheduled task config-only-link: no local folder recorded. To import it, add --map "config-only-link=PATH" or --map "automations=PATH"',
+    'Unresolved workspace of scheduled task daily-apm: no local folder recorded. To import it, add --map "daily-apm=PATH" or --map "automations=PATH"',
+    'Unresolved workspace of scheduled task paused-job: no local folder recorded. To import it, add --map "paused-job=PATH" or --map "automations=PATH"',
+    'Scheduled task repo-check: T3 Code keeps only the 2-hour period of "0 */2 * * *" and counts it from the import or from the moment you enable the task, not from the clock.'
+  ])
+
+  // Priority: --map <sidecar-id> and --map <projectId> beat --map automations; non-schedule daemon stays unresolved.
+  stderr.length = 0
+  const maps = new Map([['daily-apm', specificProj], ['proj-config-only', idMappedProj], ['automations', autoProj]])
+  const applied = await antigravity(sourceHome, (rows, tasks) => migrate(rows, { home, apply: true, maps }, tasks))
+  assert.equal(applied.totals.tasks, 5)
+  assert.equal(applied.totals.unresolvedTasks, 0)
+  assert.equal(applied.totals.imported, 4)
+  assert.equal(applied.totals.unresolved, 1)
+  assert.equal(applied.totals.newProjects, 5)
+  assert.deepEqual(stderr, [
+    'Skipping Antigravity scheduled task (--model has no model name): bad-flags',
+    'Skipping Antigravity scheduled task (unsupported command): custom-gate',
+    'Skipping Antigravity scheduled task (unsupported schedule): monthly-unsupported 0 9 1 * *',
+    'Unresolved workspace: daemon-ignored (session daemon-run-1). To import it, add --map "daemon-ignored=PATH"',
+    'Scheduled task paused-job: T3 Code keeps only the 1-hour period of "@hourly" and counts it from the import or from the moment you enable the task, not from the clock.',
+    'Scheduled task repo-check: T3 Code keeps only the 2-hour period of "0 */2 * * *" and counts it from the import or from the moment you enable the task, not from the clock.',
+    'Backup: ' + applied.snapshot
+  ])
+
+  const byId = new Map(db.prepare(`
+    SELECT t.*, p.workspace_root
+    FROM scheduled_tasks t
+    JOIN projection_projects p ON p.project_id = t.project_id
+  `).all().map(r => [r.task_id, r]))
+
+  const apmTask = byId.get('antigravity-schedule:daily-apm')
+  assert.equal(apmTask.title, 'Daily APM Update')
+  assert.equal(apmTask.prompt, 'Update global APM packages.')
+  assert.equal(apmTask.enabled, 0)
+  assert.equal(apmTask.next_run_at, null)
+  assert.equal(apmTask.thread_mode, 'new_thread')
+  assert.equal(apmTask.runtime_mode, 'auto')
+  assert.equal(apmTask.interaction_mode, 'default')
+  assert.equal(apmTask.workspace_root, specificProj)
+  assert.deepEqual(JSON.parse(apmTask.schedule_json), { type: 'fixed_time', timeOfDay: '10:00', weekdays: [1, 2, 3, 4, 5] })
+  assert.deepEqual(JSON.parse(apmTask.model_selection_json), { instanceId: 'antigravity', model: 'antigravity-default' })
+  assert.deepEqual(JSON.parse(apmTask.workspace_strategy_json), { type: 'root' })
+
+  const repoTask = byId.get('antigravity-schedule:repo-check')
+  assert.equal(repoTask.workspace_root, wsProj)
+  assert.equal(repoTask.thread_mode, 'continue')
+  assert.equal(repoTask.enabled, 0)
+  assert.deepEqual(JSON.parse(repoTask.schedule_json), { type: 'interval', everyMs: 7200000 })
+  assert.deepEqual(JSON.parse(repoTask.model_selection_json), { instanceId: 'antigravity', model: 'gemini-4-neon' })
+
+  // agent_permissions.workspace_uris takes precedence over projects/<projectId>.json.
+  const permTask = byId.get('antigravity-schedule:perm-wins')
+  assert.equal(permTask.workspace_root, permProj)
+  assert.deepEqual(JSON.parse(permTask.model_selection_json), { instanceId: 'antigravity', model: 'antigravity-default' })
+
+  const pausedTask = byId.get('antigravity-schedule:paused-job')
+  assert.equal(pausedTask.title, 'paused-job')
+  assert.equal(pausedTask.workspace_root, autoProj)
+  assert.equal(pausedTask.enabled, 0)
+  assert.deepEqual(JSON.parse(pausedTask.model_selection_json), { instanceId: 'antigravity', model: 'antigravity-default' })
+
+  const configOnlyTask = byId.get('antigravity-schedule:config-only-link')
+  assert.equal(configOnlyTask.workspace_root, idMappedProj)
+  assert.deepEqual(JSON.parse(configOnlyTask.model_selection_json), { instanceId: 'antigravity', model: 'antigravity-default' })
+
+  const threadRoots = new Map(db.prepare(`
+    SELECT t.thread_id, p.workspace_root FROM projection_threads t
+    JOIN projection_projects p ON p.project_id = t.project_id
+  `).all().map(r => [r.thread_id, r.workspace_root]))
+  assert.equal(threadRoots.get('apm-run-1'), specificProj)
+  assert.equal(threadRoots.get('paused-run-1'), autoProj)
+  assert.equal(threadRoots.get('config-only-run-1'), idMappedProj)
+  assert.equal(threadRoots.get('repo-run-1'), wsProj)
+  assert.equal(threadRoots.get('daemon-run-1'), undefined)
+
+  // Re-running skips existing tasks, writes no backup, and does not repeat the notes about them.
+  stderr.length = 0
+  const replay = await antigravity(sourceHome, (rows, tasks) => migrate(rows, { home, apply: true, maps }, tasks))
+  assert.equal(replay.totals.tasks, 0)
+  assert.equal(replay.totals.existingTasks, 5)
+  assert.equal(replay.snapshot, undefined)
+  assert.deepEqual(stderr.filter(line => line.startsWith('Scheduled task ')), [])
+
+  // --enable-tasks enables only tasks enabled in config.json and populates deterministic next_run_at.
+  db.exec('DELETE FROM scheduled_tasks')
+  const before = Date.now()
+  const enabledRun = await antigravity(sourceHome, (rows, tasks) => migrate(rows, {
+    home, apply: true, maps, enableTasks: true
+  }, tasks))
+  const after = Date.now()
+  assert.equal(enabledRun.totals.tasks, 5)
+  const enabledRows = new Map(db.prepare('SELECT task_id, enabled, next_run_at FROM scheduled_tasks').all().map(r => [r.task_id, r]))
+  const apmNext = enabledRows.get('antigravity-schedule:daily-apm').next_run_at
+  const apmValid = new Set([
+    computeNextRunAt({ type: 'fixed_time', timeOfDay: '10:00', weekdays: [1, 2, 3, 4, 5] }, before),
+    computeNextRunAt({ type: 'fixed_time', timeOfDay: '10:00', weekdays: [1, 2, 3, 4, 5] }, after)
+  ])
+  assert.equal(enabledRows.get('antigravity-schedule:daily-apm').enabled, 1)
+  assert.ok(apmValid.has(apmNext), `daily-apm next_run_at ${apmNext} not in ${[...apmValid].join(', ')}`)
+  const repoNext = Date.parse(enabledRows.get('antigravity-schedule:repo-check').next_run_at)
+  assert.equal(enabledRows.get('antigravity-schedule:repo-check').enabled, 1)
+  assert.ok(repoNext >= before + 7200000 && repoNext <= after + 7200000,
+    `repo-check next_run_at ${repoNext} outside [${before + 7200000}, ${after + 7200000}]`)
+  assert.equal(enabledRows.get('antigravity-schedule:paused-job').enabled, 0)
+  assert.equal(enabledRows.get('antigravity-schedule:paused-job').next_run_at, null)
+})
+
+/** Imports an automation source built by `files` with tasks enabled, and returns what the target then holds. */
+async function importAutomations(t, files, maps = () => ({}), options = {}) {
+  const { home, db } = fixture(t)
+  const at = name => join(home, name)
+  for (const dir of ['own', 'project', 'mapped', 'other']) mkdirSync(at(dir))
+  const uri = name => pathToFileURL(at(name)).href
+  const source = automationSource(home, files({ at, uri }))
+  const stderr = []
+  const log = t.mock.method(console, 'error', (...args) => stderr.push(args.join(' ').replaceAll(home + '/', '')))
+  const { totals } = await antigravity(source, (rows, tasks) => migrate(rows, {
+    home, apply: true, enableTasks: true, maps: new Map(Object.entries(maps(at))), ...options
+  }, tasks))
+  log.mock.restore()
+  const root = ', (SELECT workspace_root FROM projection_projects p WHERE p.project_id = x.project_id) AS root'
+  const rows = table => db.prepare(`SELECT *${root} FROM ${table} x`).all()
+    .map(row => ({ ...row, root: row.root.slice(home.length + 1) }))
+  return {
+    tasks: Object.fromEntries(rows('scheduled_tasks').map(row => [row.task_id.replace('antigravity-schedule:', ''), row])),
+    threads: Object.fromEntries(rows('projection_threads').map(row => [row.thread_id, row.root])),
+    totals, home, stderr: stderr.filter(line => !line.startsWith('Backup:'))
+  }
+}
+
+for (const [name, args, expected] of [
+  ['a prompt without a separator', ['check my messages'], { prompt: 'check my messages', model: 'antigravity-default' }],
+  ['a model slug after "=" and a prompt in two arguments', ['--model=gemini-4-neon', '--', 'a', 'b'], { prompt: 'a b', model: 'gemini-4-neon' }],
+  ['a separate model slug', ['--model', 'gemini-4-neon', '--', 'a'], { prompt: 'a', model: 'gemini-4-neon' }],
+  ['a tier alias', ['--model', 'Flash', '--', 'a'], { prompt: 'a', model: 'antigravity-default' }],
+  ['a prompt with a flag after the separator', ['--', '--title', 'a'], { prompt: '--title a', model: 'antigravity-default' }]
+]) {
+  test('Antigravity task arguments: ' + name, async t => {
+    const { tasks } = await importAutomations(t, () => ({
+      sidecars: { job: scheduleSidecar({ args: ['@daily', 'agentapi', 'new-conversation', ...args] }) }
+    }), at => ({ job: at('own') }))
+    const { prompt, model_selection_json: selection } = tasks.job
+    assert.deepEqual({ prompt, model: JSON.parse(selection).model }, expected)
+  })
+}
+
+for (const [name, args, reason] of [
+  ['an unknown flag', ['--title', 'secret', '--', 'secret'], 'unsupported flag --title'],
+  ['an unknown flag with a value', ['--title=secret', '--', 'secret'], 'unsupported flag --title'],
+  ['an option in place of a model', ['--model', '--unknown', '--', 'secret'], '--model has no model name'],
+  ['an option in place of a model after "="', ['--model=--unknown', '--', 'secret'], '--model has no model name'],
+  ['an empty model', ['--model=', '--', 'secret'], '--model has no model name'],
+  ['a model flag at the end', ['--model'], '--model has no model name'],
+  ['a prompt that starts with a dash', ['- secret list'], 'unexpected argument besides the prompt'],
+  ['a second prompt', ['secret', 'secret'], 'unexpected argument besides the prompt'],
+  ['no prompt', [], 'missing prompt'],
+  ['a blank prompt', ['--', ' '], 'missing prompt']
+]) {
+  test('Antigravity task arguments are rejected without printing the prompt: ' + name, async t => {
+    const { tasks, stderr } = await importAutomations(t, () => ({
+      sidecars: { job: scheduleSidecar({ args: ['@daily', 'agentapi', 'new-conversation', ...args] }) }
+    }), at => ({ job: at('own') }))
+    assert.deepEqual({ tasks, stderr }, { tasks: {}, stderr: [`Skipping Antigravity scheduled task (${reason}): job`] })
+  })
+}
+
+for (const [name, config, permissions, enableTasks, expected] of [
+  ['enabled in config.json', { enabled: true }, undefined, true, 1],
+  ['enabled in config.json, without --enable-tasks', { enabled: true }, undefined, false, 0],
+  ['disabled in config.json', { enabled: false }, undefined, true, 0],
+  ['with no enabled value in config.json', { projectId: 'p1' }, undefined, true, 0],
+  ['not listed in config.json', undefined, undefined, true, 0],
+  ['with an empty list of access grants', { enabled: true }, { access_grants: [] }, true, 1],
+  ['with access grants', { enabled: true }, { access_grants: ['command(secret)'] }, true, 0]
+]) {
+  test(`a scheduled task ${name} is imported ${expected ? 'enabled' : 'disabled'}`, async t => {
+    const files = () => ({
+      config: config ? { job: config } : {}, sidecars: { job: scheduleSidecar({ agent_permissions: permissions }) }
+    })
+    const { tasks, totals } = await importAutomations(t, files, at => ({ job: at('own') }), { enableTasks })
+    const preview = await importAutomations(t, files, at => ({ job: at('own') }), { enableTasks, apply: false })
+    assert.deepEqual(
+      [tasks.job.enabled, tasks.job.next_run_at !== null, totals.enabledTasks, preview.totals.enabledTasks],
+      [expected, expected === 1, expected, expected], 'enabled, has a next run, total, total of the preview')
+  })
+}
+
+test('access grants are reported by task ID and without their contents', async t => {
+  const { stderr } = await importAutomations(t, () => ({
+    sidecars: { job: scheduleSidecar({ agent_permissions: { access_grants: ['command(secret)'] } }) }
+  }), at => ({ job: at('own') }))
+  assert.deepEqual(stderr, ['Scheduled task job: its access_grants are not imported, because T3 Code has no per-task '
+    + 'permission list. The task is imported disabled, even with --enable-tasks. Review its permission mode in T3 Code '
+    + 'before you enable it.'])
+})
+
+const folder = uri => ({ projectResources: { resources: [{ folderUri: uri }] } })
+const run = { id: 'run', projectId: 'p1' }
+const oneJob = project => ({
+  config: { job: { projectId: 'p1' } }, projects: { p1: project }, sidecars: { job: scheduleSidecar() }, conversations: [run]
+})
+const twoJobs = project => ({
+  config: { joba: { projectId: 'p1' }, jobb: { projectId: 'p1' } }, projects: { p1: project },
+  sidecars: { joba: scheduleSidecar(), jobb: scheduleSidecar() }, conversations: [run]
+})
+
+for (const [name, files, maps, expected] of [
+  ['the project folder is the default', ({ uri }) => oneJob(folder(uri('project'))), {},
+    { job: 'project', run: 'project' }],
+  ['a project ID wins over the project folder', ({ uri }) => oneJob(folder(uri('project'))), { p1: 'mapped' },
+    { job: 'mapped', run: 'mapped' }],
+  ['a sidecar ID wins over the project folder and the project ID', ({ uri }) => oneJob(folder(uri('project'))),
+    { p1: 'other', job: 'mapped' }, { job: 'mapped', run: 'mapped' }],
+  ['a project ID wins over "automations"', () => oneJob({}), { automations: 'other', p1: 'mapped' },
+    { job: 'mapped', run: 'mapped' }],
+  ['"automations" leaves a known project folder alone', ({ uri }) => oneJob(folder(uri('project'))),
+    { automations: 'mapped' }, { job: 'project', run: 'project' }],
+  ['a deleted project folder can be mapped by project ID', ({ uri }) => oneJob(folder(uri('gone'))), { p1: 'mapped' },
+    { job: 'mapped', run: 'mapped' }],
+  ['the workspace URI of a conversation wins over an ID', ({ uri }) => ({
+    ...oneJob({}), conversations: [{ ...run, uris: JSON.stringify([uri('own')]) }]
+  }), { p1: 'mapped' }, { job: 'mapped', run: 'own' }],
+  ['a conversation outside automations follows its project folder', ({ uri }) => ({
+    projects: { p1: folder(uri('project')) }, conversations: [run]
+  }), {}, { run: 'project' }],
+  ['the sidecar IDs of two schedules do not place their shared conversations', () => twoJobs({}),
+    { joba: 'mapped', jobb: 'other' }, { joba: 'mapped', jobb: 'other' }],
+  ['the project ID places the conversations of two schedules', () => twoJobs({}), { joba: 'other', p1: 'mapped' },
+    { joba: 'other', jobb: 'mapped', run: 'mapped' }],
+  ['"automations" places the conversations of two schedules', () => twoJobs({}), { automations: 'mapped' },
+    { joba: 'mapped', jobb: 'mapped', run: 'mapped' }],
+  ['a schedule beside a daemon stands for the conversations', () => ({
+    ...twoJobs({}), sidecars: { joba: { builtin: 'daemon' }, jobb: scheduleSidecar() }
+  }), { jobb: 'mapped' }, { jobb: 'mapped', run: 'mapped' }],
+  ['a schedule linked in config.json counts beside another sidecar in the project file', () => oneJob({
+    sidecar: { sidecarId: 'old' }
+  }), { automations: 'mapped' }, { job: 'mapped', run: 'mapped' }],
+  ['a project file alone links a schedule', ({ uri }) => ({
+    ...oneJob({ ...folder(uri('project')), sidecar: { sidecarId: 'job' } }), config: {}
+  }), {}, { job: 'project', run: 'project' }],
+  ['a gitFolder after a remote resource is the project folder', ({ uri }) => oneJob({
+    projectResources: { resources: [{ remoteResource: {} }, { gitFolder: { folderUri: uri('project') } }] }
+  }), {}, { job: 'project', run: 'project' }]
+]) {
+  test('Antigravity workspaces: ' + name, async t => {
+    const byName = at => Object.fromEntries(Object.entries(maps).map(([key, dir]) => [key, at(dir)]))
+    const { tasks, threads } = await importAutomations(t, files, byName)
+    const roots = Object.fromEntries(Object.entries(tasks).map(([id, task]) => [id, task.root]))
+    assert.deepEqual({ ...roots, ...threads }, expected)
+  })
+}
+
+test('an unresolved automation or conversation is reported with the --map keys that resolve it', async t => {
+  const files = () => ({ ...twoJobs({}), conversations: [run, { id: 'plain', projectId: 'outside-of-project' }] })
+  const { stderr } = await importAutomations(t, files)
+  assert.deepEqual(stderr, [
+    'Unresolved workspace: outside-of-project (session plain). To import it, add --map "outside-of-project=PATH"',
+    'Unresolved workspace: p1 (session run). To import it, add --map "p1=PATH" or --map "automations=PATH"',
+    'Unresolved workspace of scheduled task joba: no local folder recorded. To import it, add --map "joba=PATH" or --map "automations=PATH"',
+    'Unresolved workspace of scheduled task jobb: no local folder recorded. To import it, add --map "jobb=PATH" or --map "automations=PATH"'
+  ])
+  const placed = {}
+  for (const key of new Set(stderr.join().match(/(?<=--map ")[^=]+/g))) {
+    const { tasks, threads } = await importAutomations(t, files, at => ({ [key]: at('mapped') }))
+    placed[key] = [...Object.keys(tasks), ...Object.keys(threads)].sort()
+  }
+  assert.deepEqual(placed, {
+    'outside-of-project': ['plain'], p1: ['joba', 'jobb', 'run'], automations: ['joba', 'jobb', 'run'],
+    joba: ['joba'], jobb: ['jobb']
+  })
+})
+
+/** Creates `repo` with a linked worktree `wt` beside it, both holding a folder `sub`. */
+function repoWithWorktree(at) {
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.org', ...args], { stdio: 'pipe' })
+  mkdirSync(at('repo/sub'), { recursive: true })
+  writeFileSync(at('repo/sub/file'), '')
+  git('init', '-q', at('repo'))
+  git('-C', at('repo'), 'add', '.')
+  git('-C', at('repo'), 'commit', '-qm', 'first')
+  git('-C', at('repo'), 'worktree', 'add', '-q', '-b', 'feature', at('wt'))
+}
+
+for (const [name, workspace, maps, expected] of [
+  ['the main checkout', 'repo', {}, { root: 'repo', strategy: { type: 'root' } }],
+  ['a linked worktree', 'wt', {}, { root: 'repo', strategy: { type: 'existing_worktree', worktreePath: 'wt' } }],
+  ['a folder in a linked worktree', 'wt/sub', {}, { root: 'repo', strategy: { type: 'existing_worktree', worktreePath: 'wt' } }],
+  ['a linked worktree mapped by ID to the main checkout', 'wt', { job: 'repo' }, { root: 'repo', strategy: { type: 'root' } }],
+  ['a linked worktree mapped by path to the main checkout', 'wt', { wt: 'repo' }, { root: 'repo', strategy: { type: 'root' } }],
+  ['a linked worktree given with --map, as a project of its own', 'own', { job: 'wt' }, { root: 'wt', strategy: { type: 'root' } }],
+  ['a repository folder given with --map', 'own', { job: 'repo/sub' }, { root: 'repo/sub', strategy: { type: 'root' } }],
+  ['a deleted folder mapped to an existing one', 'repo/gone', { job: 'mapped' }, { root: 'mapped', strategy: { type: 'root' } }],
+  ['a folder under .claude/worktrees outside a repository', 'own/.claude/worktrees/x', {},
+    { root: 'own/.claude/worktrees/x', strategy: { type: 'root' } }],
+  ['a folder under .codex/worktrees outside a repository', 'own/.codex/worktrees/x', {},
+    { root: 'own/.codex/worktrees/x', strategy: { type: 'root' } }]
+]) {
+  test('a scheduled task runs in ' + name, async t => {
+    const { tasks } = await importAutomations(t, ({ at, uri }) => {
+      repoWithWorktree(at)
+      for (const tool of ['.claude', '.codex']) mkdirSync(at(`own/${tool}/worktrees/x`), { recursive: true })
+      return { sidecars: { job: scheduleSidecar({ agent_permissions: { workspace_uris: [uri(workspace)] } }) } }
+    }, at => Object.fromEntries(Object.entries(maps).map(([key, dir]) => [key === 'wt' ? at(key) : key, at(dir)])))
+    const { worktreePath, ...strategy } = JSON.parse(tasks.job.workspace_strategy_json)
+    if (worktreePath) strategy.worktreePath = worktreePath.split('/').at(-1)
+    assert.deepEqual({ root: tasks.job.root, strategy }, expected)
+  })
+}
+
+for (const [name, workspaces, maps, reason] of [
+  ['a deleted folder in a repository', ['repo/gone'], {}, 'repo/gone is not an existing directory. To import it, add --map "job=PATH"'],
+  ['a deleted folder outside a repository', ['gone'], {}, 'gone is not an existing directory. To import it, add --map "job=PATH"'],
+  ['two deleted folders', ['gone', 'gone2'], {}, 'gone is not an existing directory. To import it, add --map "job=PATH"'],
+  ['a file', ['repo/sub/file'], {}, 'repo/sub/file is not an existing directory. To import it, add --map "job=PATH"'],
+  ['a mapping to a missing folder', ['repo'], { job: 'gone' }, 'gone, given with --map, is not an existing directory'],
+  ['a workspace that is only remote', ['vscode-remote://host/x'], {},
+    'no local folder recorded. To import it, add --map "job=PATH" or --map "automations=PATH"']
+]) {
+  test('a scheduled task stays unresolved with ' + name, async t => {
+    const { tasks, totals, stderr } = await importAutomations(t, ({ at, uri }) => {
+      repoWithWorktree(at)
+      return {
+        ...oneJob(folder(uri('project'))), conversations: [],
+        sidecars: { job: scheduleSidecar({
+          agent_permissions: { workspace_uris: workspaces.map(w => w.includes('://') ? w : uri(w)) }
+        }) }
+      }
+    }, at => Object.fromEntries(Object.entries(maps).map(([key, dir]) => [key, at(dir)])))
+    assert.deepEqual({ tasks, unresolved: totals.unresolvedTasks, stderr },
+      { tasks: {}, unresolved: 1, stderr: ['Unresolved workspace of scheduled task job: ' + reason] })
+  })
+}
+
+test('a conversation in an existing folder under .claude/worktrees outside a repository belongs to the parent folder', async t => {
+  const { threads } = await importAutomations(t, ({ at, uri }) => {
+    mkdirSync(at('own/.claude/worktrees/x'), { recursive: true })
+    return { conversations: [{ id: 'run', uris: JSON.stringify([uri('own/.claude/worktrees/x')]) }] }
+  })
+  assert.deepEqual(threads, { run: 'own' })
+})
+
+test('a conversation in a deleted folder of a repository keeps the project of the repository', async t => {
+  const { threads } = await importAutomations(t, ({ at, uri }) => {
+    repoWithWorktree(at)
+    return { conversations: [{ id: 'run', uris: JSON.stringify([uri('repo/gone')]) }] }
+  })
+  assert.deepEqual(threads, { run: 'repo' })
+})
+
+for (const [name, workspaces, maps, root, leftOut] of [
+  ['the first local folder', ['vscode-remote://host/x', 'own', 'own/', 'other'], {}, 'own', 'vscode-remote://host/x, other'],
+  ['the first existing folder', ['gone', 'repo/sub/file', 'own'], {}, 'own', 'gone, repo/sub/file'],
+  ['the first existing folder', ['loop', 'own'], {}, 'own', 'loop'],
+  ['the target for a missing folder', ['gone', 'own'], { gone: 'mapped' }, 'mapped', 'own'],
+  ['the target for the second missing folder', ['gone', 'gone2'], { gone2: 'mapped' }, 'mapped', 'gone'],
+  ['the first folder despite a mapping of the missing one', ['own', 'gone'], { gone: 'mapped' }, 'own', 'gone'],
+  ['the first folder despite a mapping of the other one', ['own', 'other'], { other: 'mapped' }, 'own', 'other'],
+  ['the target for its only folder', ['own'], { job: 'mapped' }, 'mapped'],
+  ['the target for one of two folders', ['own', 'other'], { own: 'mapped' }, 'mapped', 'other'],
+  ['the target for a sidecar ID', ['vscode-remote://host/x', 'own'], { job: 'mapped' }, 'mapped', 'vscode-remote://host/x, own'],
+  ['the repository of a subfolder and another folder', ['repo/sub', 'other'], {}, 'repo', 'other'],
+  ['the repository of a subfolder and itself', ['repo/sub', 'repo'], {}, 'repo'],
+  ['the repository of itself and a subfolder', ['repo', 'repo/sub'], {}, 'repo']
+]) {
+  test(`a scheduled task for ${workspaces.join(' and ')} runs in ${name}`, async t => {
+    const { tasks, stderr } = await importAutomations(t, ({ at, uri }) => {
+      repoWithWorktree(at)
+      symlinkSync('loop', at('loop'))
+      const uris = workspaces.map(workspace => workspace.includes('://') ? workspace : uri(workspace))
+      return { sidecars: { job: scheduleSidecar({ agent_permissions: { workspace_uris: uris } }) } }
+    }, at => Object.fromEntries(Object.entries(maps).map(([key, dir]) => [key === 'job' ? key : at(key), at(dir)])))
+    assert.deepEqual({ root: tasks.job.root, stderr }, { root, stderr: leftOut ? [
+      `Scheduled task job: T3 Code runs a task in one folder, here ${root}. Folders left out: ${leftOut}.`
+    ] : [] })
+  })
+}
+
+test('a preview leaves the tasks it is given unchanged for the import after it', async t => {
+  const { home, db } = fixture(t)
+  const task = Object.freeze({
+    id: 'job', sidecarId: 'job', provider: 'antigravity', title: 'Job', prompt: 'Go', enabled: true,
+    schedule: { type: 'interval', everyMs: 3600000 }, threadMode: 'new_thread', cwd: home, created: 1000, updated: 2000
+  })
+  await migrate([], { home }, [task])
+  await migrate([], { home, apply: true, enableTasks: true }, [task])
+  assert.equal(db.prepare('SELECT enabled FROM scheduled_tasks').get().enabled, 1)
+})
+
+test('a second import counts a task as existing after its folder is deleted', async t => {
+  const { home } = fixture(t)
+  const cwd = join(home, 'gone-later')
+  mkdirSync(cwd)
+  const task = {
+    id: 'job', sidecarId: 'job', provider: 'antigravity', title: 'Job', prompt: 'Go', enabled: true, mapKeys: [],
+    schedule: { type: 'interval', everyMs: 3600000 }, threadMode: 'new_thread', cwd, created: 1000, updated: 2000
+  }
+  await migrate([], { home, apply: true }, [task])
+  rmSync(cwd, { recursive: true })
+  const { totals } = await migrate([], { home, apply: true }, [task])
+  assert.deepEqual({ existing: totals.existingTasks, unresolved: totals.unresolvedTasks }, { existing: 1, unresolved: 0 })
+})
+
+for (const [profile, tasks] of [
+  ['antigravity', 1], ['antigravity-cli', 1], ['antigravity-ide', 1], ['antigravity.bak', 0], ['antigravity-cli.bak', 0]
+]) {
+  test(`the source directory ${profile} ${tasks ? 'reads' : 'skips and reports'} the sibling config`, async t => {
+    const { totals, stderr } = await importAutomations(t, ({ at, uri }) => {
+      if (profile !== 'antigravity-cli.bak') mkdirSync(at('gemini/antigravity'), { recursive: true })
+      return { ...oneJob(folder(uri('project'))), conversations: [], profile }
+    })
+    assert.deepEqual({ tasks: totals.tasks, stderr }, { tasks, stderr: tasks ? [] : [
+      `Skipping scheduled automations and project folders in gemini/config: ${profile} is not the directory name of a `
+        + 'live Antigravity profile (antigravity, antigravity-cli, antigravity-ide). To import them, pass --source-home '
+        + 'with a profile of that name.'
+    ] })
+  })
+}
+
+test('a second import without --map counts the task that --map placed as existing', async t => {
+  const { home } = fixture(t)
+  const task = {
+    id: 'job', sidecarId: 'job', provider: 'antigravity', title: 'Job', prompt: 'Go', enabled: true, mapKeys: ['job'],
+    schedule: { type: 'interval', everyMs: 3600000 }, threadMode: 'new_thread', created: 1000, updated: 2000
+  }
+  await migrate([], { home, apply: true, maps: new Map([['job', home]]) }, [task])
+  const { totals } = await migrate([], { home, apply: true }, [task])
+  assert.deepEqual({ existing: totals.existingTasks, unresolved: totals.unresolvedTasks }, { existing: 1, unresolved: 0 })
+})
+
+for (const dir of ['projects', 'sidecars']) {
+  test(`an unreadable config directory ${dir} is reported, and the conversations are imported`,
+    { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'needs file permissions that apply' : false }, async t => {
+      const { home } = fixture(t)
+      const own = join(home, 'own')
+      mkdirSync(own)
+      const source = automationSource(home, { conversations: [{ id: 'run', uris: JSON.stringify([pathToFileURL(own).href]) }] })
+      const path = join(home, 'gemini/config', dir)
+      mkdirSync(path, { recursive: true })
+      chmodSync(path, 0)
+      const stderr = []
+      const log = t.mock.method(console, 'error', (...args) => stderr.push(args.join(' ')))
+      const sessions = await antigravity(source, rows => rows.map(row => row.id)).finally(() => chmodSync(path, 0o700))
+      log.mock.restore()
+      assert.deepEqual(sessions, ['run'])
+      assert.equal(stderr.length, 1, stderr.join('\n'))
+      assert.ok(stderr[0].startsWith(`Skipping unreadable Antigravity config directory: ${path} `), stderr[0])
+    })
+}
+
+test('a sidecar.json that cannot be examined is reported, and the other tasks and conversations are imported', async t => {
+  const { tasks, threads, stderr } = await importAutomations(t, ({ at, uri }) => {
+    mkdirSync(at('gemini/config/sidecars/bad'), { recursive: true })
+    symlinkSync('sidecar.json', at('gemini/config/sidecars/bad/sidecar.json'))
+    return oneJob(folder(uri('project')))
+  })
+  assert.deepEqual({ tasks: Object.keys(tasks), threads }, { tasks: ['job'], threads: { run: 'project' } })
+  assert.equal(stderr.length, 1, stderr.join('\n'))
+  assert.match(stderr[0], /^Skipping unreadable Antigravity config file: gemini\/config\/sidecars\/bad\/sidecar\.json /)
+})
+
+test('Antigravity handles malformed config files, non-directory entries, and does not leak sibling config into backups', async t => {
+  const { home } = fixture(t)
+  const base = join(home, 'gemini')
+  const liveHome = join(base, 'antigravity')
+  const backupHome = join(base, 'antigravity.bak')
+  const liveConfig = join(base, 'config')
+  const liveProj = join(home, 'live-proj')
+  mkdirSync(liveHome, { recursive: true })
+  mkdirSync(backupHome, { recursive: true })
+  mkdirSync(join(liveConfig, 'sidecars/live-task'), { recursive: true })
+  mkdirSync(join(liveConfig, 'projects'), { recursive: true })
+  mkdirSync(liveProj)
+  writeFileSync(join(liveConfig, 'config.json'), JSON.stringify({ sidecars: { 'live-task': { enabled: true, projectId: 'p1' } } }))
+  writeFileSync(join(liveConfig, 'projects/p1.json'), JSON.stringify({
+    id: 'p1', projectResources: { resources: [{ folderUri: pathToFileURL(liveProj).href }] }, sidecar: { sidecarId: 'live-task' }
+  }))
+  writeFileSync(join(liveConfig, 'sidecars/live-task/sidecar.json'), JSON.stringify({
+    builtin: 'schedule', args: ['@hourly', 'agentapi', 'new-conversation', '--', 'Live task']
+  }))
+  createAntigravityDb(backupHome, [
+    { id: 'bak-1', title: 'Backup', updated: '2026-12-28 07:00:00+00:00', uris: '', projectId: 'p1' }
+  ])
+  const backupResult = await antigravity(backupHome, (sessions, tasks) => ({ sessions, tasks }))
+  assert.equal(backupResult.tasks.length, 0)
+  assert.equal(backupResult.sessions[0].cwd, undefined)
+  assert.deepEqual(backupResult.sessions[0].mapKeys, ['p1'])
+
+  // Malformed JSON and non-directory projects/sidecars entries do not crash conversation reading.
+  const brokenBase = join(home, 'broken-gemini')
+  const brokenHome = join(brokenBase, 'antigravity')
+  const brokenConfig = join(brokenBase, 'config')
+  mkdirSync(brokenHome, { recursive: true })
+  mkdirSync(brokenConfig, { recursive: true })
+  writeFileSync(join(brokenConfig, 'config.json'), '{bad')
+  writeFileSync(join(brokenConfig, 'projects'), 'not a directory')
+  writeFileSync(join(brokenConfig, 'sidecars'), 'not a directory')
+  createAntigravityDb(brokenHome, [
+    { id: 'ok-1', title: 'OK', updated: '2026-12-28 07:00:00+00:00', uris: JSON.stringify([pathToFileURL(liveProj).href]) }
+  ])
+  const stderr = []
+  t.mock.method(console, 'error', (...args) => stderr.push(args.join(' ')))
+  const brokenResult = await antigravity(brokenHome, (sessions, tasks) => ({ sessions, tasks }))
+  assert.equal(brokenResult.sessions.length, 1)
+  assert.equal(brokenResult.tasks.length, 0)
+  assert.equal(stderr.length, 1)
+  assert.match(stderr[0], /^Skipping malformed Antigravity config\.json:/)
+})
+
+test('scheduled task import respects --project filter, validates scheduled_tasks schema, rolls back on error, and works via CLI', async t => {
+  const { home, db } = fixture(t)
+  const projA = join(home, 'proj-a')
+  const projB = join(home, 'proj-b')
+  mkdirSync(projA)
+  mkdirSync(projB)
+  const baseTask = {
+    id: 'antigravity-schedule:task-a',
+    sidecarId: 'task-a',
+    provider: 'antigravity',
+    title: 'Task A',
+    prompt: 'Do A',
+    enabled: true,
+    schedule: { type: 'interval', everyMs: 3600000 },
+    threadMode: 'new_thread',
+    model: 'antigravity-default',
+    cwd: projA,
+    created: 1000,
+    updated: 2000
+  }
+  const taskB = { ...baseTask, id: 'antigravity-schedule:task-b', sidecarId: 'task-b', title: 'Task B', cwd: projB }
+
+  const filtered = await migrate([], { home, apply: true, project: projA }, [baseTask, taskB])
+  assert.equal(filtered.totals.tasks, 1)
+  assert.equal(filtered.totals.newProjects, 1)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM scheduled_tasks').get().n, 1)
+
+  // Rollback removes both the new project and the task when a trigger aborts the insert.
+  db.exec(`CREATE TRIGGER reject_task BEFORE INSERT ON scheduled_tasks
+    WHEN NEW.task_id = 'antigravity-schedule:task-b' BEGIN SELECT RAISE(ABORT, 'task failed'); END`)
+  await assert.rejects(migrate([], { home, apply: true }, [taskB]), /task failed/)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM scheduled_tasks').get().n, 1)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM projection_projects').get().n, 1)
+
+  // Missing scheduled_tasks table is allowed when --project excludes all tasks, and rejected when a task matches.
+  db.exec('DROP TABLE scheduled_tasks')
+  assert.equal((await migrate([], { home, apply: false, project: projA }, [taskB])).totals.tasks, 0)
+  await assert.rejects(migrate([], { home, apply: false }, [taskB]), /Missing scheduled_tasks table/)
+
+  // Incomplete or incompatible scheduled_tasks schema fails in preview before apply.
+  db.exec('CREATE TABLE scheduled_tasks(task_id TEXT PRIMARY KEY, title TEXT NOT NULL)')
+  await assert.rejects(migrate([], { home, apply: false }, [taskB]), /missing column prompt/)
+  db.exec('DROP TABLE scheduled_tasks')
+  db.exec(`CREATE TABLE scheduled_tasks(task_id TEXT PRIMARY KEY, title TEXT NOT NULL, prompt TEXT NOT NULL,
+    enabled INTEGER NOT NULL, schedule_json TEXT NOT NULL, project_id TEXT NOT NULL, thread_id TEXT,
+    thread_mode TEXT NOT NULL DEFAULT 'new_thread', workspace_strategy_json TEXT NOT NULL,
+    model_selection_json TEXT NOT NULL, runtime_mode TEXT NOT NULL, interaction_mode TEXT NOT NULL,
+    created_by TEXT NOT NULL, creation_source TEXT NOT NULL, created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL, next_run_at TEXT, last_run_at TEXT, last_run_status TEXT NOT NULL,
+    last_run_error TEXT, run_count INTEGER NOT NULL, extra_required TEXT NOT NULL)`)
+  await assert.rejects(migrate([], { home, apply: false }, [taskB]), /required column extra_required/)
+
+  // End-to-end CLI test with --enable-tasks, --map automations=..., and --list.
+  const cliTarget = fixture(t)
+  const cliRoot = join(cliTarget.home, 'gemini')
+  const cliSource = join(cliRoot, 'antigravity')
+  const cliConfig = join(cliRoot, 'config')
+  const cliAutoProj = join(cliTarget.home, 'cli-auto')
+  mkdirSync(cliSource, { recursive: true })
+  mkdirSync(join(cliConfig, 'sidecars/cli-job'), { recursive: true })
+  mkdirSync(cliAutoProj)
+  createAntigravityDb(cliSource, [])
+  writeFileSync(join(cliConfig, 'config.json'), JSON.stringify({ sidecars: { 'cli-job': { enabled: true } } }))
+  writeFileSync(join(cliConfig, 'sidecars/cli-job/sidecar.json'), JSON.stringify({
+    builtin: 'schedule',
+    display_name: 'CLI Scheduled Job',
+    args: ['@midnight', 'agentapi', 'new-conversation', '--model=inherit', '--', 'Run nightly job.']
+  }))
+  const cliArgs = home => ['antigravity', '--list', '--apply', '--source-home', cliSource, '--t3-home', home,
+    '--map', `automations=${cliAutoProj}`]
+  const cliOut = runCli([...cliArgs(cliTarget.home), '--enable-tasks'])
+  assert.match(cliOut, /1 .*cli-auto \(scheduled tasks\)/)
+  assert.match(cliOut, /tasks: 1/)
+  const cliTask = cliTarget.db.prepare('SELECT task_id, title, enabled, next_run_at, model_selection_json FROM scheduled_tasks').get()
+  assert.equal(cliTask.task_id, 'antigravity-schedule:cli-job')
+  assert.equal(cliTask.title, 'CLI Scheduled Job')
+  assert.equal(cliTask.enabled, 1)
+  assert.ok(Number.isFinite(Date.parse(cliTask.next_run_at)), `expected ISO next_run_at, got ${cliTask.next_run_at}`)
+  assert.deepEqual(JSON.parse(cliTask.model_selection_json), { instanceId: 'antigravity', model: 'antigravity-default' })
+
+  const defaultTarget = fixture(t)
+  assert.match(runCli(cliArgs(defaultTarget.home)), /enabledTasks: 0/)
+  assert.deepEqual({ ...defaultTarget.db.prepare('SELECT enabled, next_run_at FROM scheduled_tasks').get() },
+    { enabled: 0, next_run_at: null })
 })
